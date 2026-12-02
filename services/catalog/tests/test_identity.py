@@ -306,3 +306,32 @@ def test_provider_attribution_is_bounded_even_with_many_storefront_rows(store):
         group = artist_groups(conn, ["fixture-1"])["fixture-1"]
         assert len(group["providers"]) == 100
         assert group["providers_truncated"]
+
+
+def song_record(source, identifier, country="global"):
+    return replace(
+        artist(source, identifier, "Same Song", country),
+        key=entity_key(country, "song", identifier, source),
+        kind="song",
+    )
+
+
+def test_song_groups_use_exact_evidence_only(store):
+    from catalog.identity import song_groups
+
+    video = "a" * 11
+    mb = song_record("musicbrainz", "11111111-1111-4111-8111-111111111111")
+    yt = song_record("youtube", video)
+    ytm = song_record("ytmusic", video)
+    deezer = song_record("deezer", "27")
+    lookalike = song_record("deezer", "28")
+    ingest(store, mb, yt, ytm, deezer, lookalike)
+    link(store, mb, "deezer", "27", "song")
+    keys = [mb.key, yt.key, ytm.key, deezer.key, lookalike.key]
+    with store.transaction() as conn:
+        groups = song_groups(conn, keys)
+    assert {groups[key]["canonical_id"] for key in (mb.key, yt.key, ytm.key, deezer.key)} == {
+        min(mb.key, yt.key, ytm.key, deezer.key)
+    }
+    assert yt.key in {p["key"] for p in groups[ytm.key]["providers"]} | {yt.key}
+    assert lookalike.key not in groups

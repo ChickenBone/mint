@@ -100,6 +100,81 @@ def rebuild_artists(conn):
             link_artist(conn, row["key"], row["provider"], row["kind"], row["identifier"])
 
 
+def song_groups(conn, keys):
+    """Group the same recording across sources within one candidate window.
+
+    Only exact evidence merges: a shared YouTube video ID (youtube/ytmusic) or a retained
+    MusicBrainz/Wikidata link to another source's ID. Titles never prove equivalence, and
+    components that would hold two different IDs for one provider stay apart.
+    """
+    rows = conn.execute(
+        """SELECT key,source,provider_id FROM entities
+           WHERE kind='song' AND key=ANY(%s) ORDER BY key""",
+        (list(keys),),
+    ).fetchall()
+    members = {row["key"]: row for row in rows}
+    if len(members) < 2:
+        return {}
+    edges = []
+    by_video = {}
+    for key, row in members.items():
+        if row["source"] in ("youtube", "ytmusic"):
+            by_video.setdefault(row["provider_id"], []).append(key)
+    for video_keys in by_video.values():
+        edges.extend((video_keys[0], other) for other in video_keys[1:])
+    links = conn.execute(
+        """SELECT e.key AS left_key,t.key AS right_key
+           FROM entities e JOIN entity_links l ON l.key=e.key
+           JOIN entities t ON t.source=l.provider AND t.provider_id=l.identifier
+             AND t.kind='song'
+           WHERE e.key=ANY(%s) AND t.key=ANY(%s) AND e.kind='song'
+             AND e.source IN ('musicbrainz','wikidata') AND l.kind='song'
+             AND l.canonical_status NOT IN ('excluded','conflict')
+           ORDER BY e.key,t.key""",
+        (list(members), list(members)),
+    ).fetchall()
+    edges.extend((link["left_key"], link["right_key"]) for link in links)
+
+    def provider_ids(row):
+        source = "ytmusic" if row["source"] == "youtube" else row["source"]
+        return source, row["provider_id"]
+
+    parent = {key: key for key in members}
+    held = {key: {provider_ids(members[key])} for key in members}
+
+    def find(key):
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    for left, right in edges:
+        a, b = find(left), find(right)
+        if a == b:
+            continue
+        first = {}
+        for source, identifier in held[a] | held[b]:
+            if first.setdefault(source, identifier) != identifier:
+                break
+        else:
+            parent[max(a, b)] = min(a, b)
+            held[min(a, b)] = held[a] | held[b]
+    components = {}
+    for key in members:
+        components.setdefault(find(key), []).append(key)
+    groups = {}
+    for canonical_id, component in components.items():
+        if len(component) < 2:
+            continue
+        providers = [
+            {"key": key, "source": members[key]["source"], "provider_id": members[key]["provider_id"]}
+            for key in sorted(component)
+        ]
+        for key in component:
+            groups[key] = {"canonical_id": canonical_id, "providers": providers}
+    return groups
+
+
 def artist_groups(conn, keys):
     """Bounded provider attribution for groups touched by this candidate window."""
     rows = conn.execute(
