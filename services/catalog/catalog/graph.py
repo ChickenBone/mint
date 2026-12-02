@@ -62,11 +62,15 @@ def artist_network(conn, *, key=None, query="", after="", limit=12):
         ).fetchall()
         credit_limit = 50 if key else 10
         records = conn.execute(
-            """SELECT DISTINCT r.key,r.title,r.kind,r.url FROM edges a
-               JOIN entities r ON r.key=a.source
-               WHERE a.target=ANY(%s) AND a.relation='artist'
-               AND r.kind IN ('song','album') AND r.key>%s
-               ORDER BY r.key LIMIT %s""",
+            """SELECT t.key,t.title,t.kind,t.url FROM (
+                 SELECT DISTINCT ON (COALESCE(s.canonical_id,r.key))
+                   r.key,r.title,r.kind,r.url FROM edges a
+                 JOIN entities r ON r.key=a.source
+                 LEFT JOIN canonical_songs s ON s.identity=r.song_identity
+                 WHERE a.target=ANY(%s) AND a.relation='artist'
+                 AND r.kind IN ('song','album')
+                 ORDER BY COALESCE(s.canonical_id,r.key),r.key) t
+               WHERE t.key>%s ORDER BY t.key LIMIT %s""",
             ([row["key"] for row in aliases], after if key else "", credit_limit + 1),
         ).fetchall()
         if len(records) > credit_limit:

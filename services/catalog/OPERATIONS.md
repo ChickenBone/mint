@@ -817,6 +817,15 @@ explicit error is shown and the record/evidence controls remain usable.
 
 ## Artist identity
 
+Song identity (schema v12): `entities.song_identity` and `canonical_songs`
+work like the artist mapping. Songs merge only on a shared YouTube/YT Music
+video ID or a retained MusicBrainz/Wikidata song link; titles never merge, and
+conflicting same-provider IDs stay apart. `/v1/search` and `/v1/entities/{key}`
+group songs with provider attribution (`group_artists=false` returns raw
+records), artist-network credits collapse one song per group, and the mixed
+catalog graph uses the canonical id. Rebuilds (`reconcile-artists`) preserve
+excluded links.
+
 `entities` retains every source record. Its generated `artist_identity` normalizes
 only exact provider identifiers: the shared YouTube/YouTube Music UC channel
 namespace and Apple artist IDs across storefronts. `canonical_artists` is a

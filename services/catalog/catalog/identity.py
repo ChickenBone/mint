@@ -124,15 +124,20 @@ def rebuild_songs(conn):
 
 
 def artist_groups(conn, keys):
-    """Bounded provider attribution for groups touched by this candidate window."""
+    """Bounded provider attribution for artist and song groups in this candidate window."""
+    return {**_groups(conn, keys, "artist"), **_groups(conn, keys, "song")}
+
+
+def _groups(conn, keys, entity):
+    table, column, _ = TABLES[entity]
     rows = conn.execute(
-        """WITH requested AS (
-             SELECT e.key,c.canonical_id FROM entities e JOIN canonical_artists c
-             ON c.identity=e.artist_identity WHERE e.key=ANY(%s))
+        f"""WITH requested AS (
+             SELECT e.key,c.canonical_id FROM entities e JOIN {table} c
+             ON c.identity=e.{column} WHERE e.key=ANY(%s))
            SELECT r.key AS requested_key,r.canonical_id,p.*
            FROM requested r CROSS JOIN LATERAL (
              SELECT e.key,e.source,e.country,e.provider_id,e.title,e.url
-             FROM canonical_artists c JOIN entities e ON e.artist_identity=c.identity
+             FROM {table} c JOIN entities e ON e.{column}=c.identity
              WHERE c.canonical_id=r.canonical_id ORDER BY e.key LIMIT 101
            ) p ORDER BY r.key,p.key""",
         (keys,),

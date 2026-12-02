@@ -182,3 +182,26 @@ def test_large_neighborhood_is_capped_with_no_dangling_links(store, song):
     assert result["limits"]["view_capacity"]
     keys = {node["key"] for node in result["nodes"]}
     assert all(edge["source"] in keys and edge["target"] in keys for edge in result["edges"])
+
+
+def test_linked_songs_are_one_credit_and_one_neighbor(store, song):
+    from catalog.catalog_network import catalog_network
+
+    first = artist("musicbrainz", ARTIST_ID, "First Artist")
+    second = artist("musicbrainz", ALBUM_ID, "Second Artist")
+    credits = (first.key, second.key)
+    mb = replace(song, artist_keys=credits)
+    copy = replace(
+        song, key="deezer:global:song:27", source="deezer", origin="deezer",
+        provider_id="27", artist_keys=credits,
+    )
+    ingest(store, first, second, mb, copy)
+    assert graph(store)["edges"][0]["evidence_count"] == 2
+    link(store, mb, "deezer", "27", "song")
+    edge = graph(store)["edges"][0]
+    assert edge["evidence_count"] == 1
+    with store.transaction() as conn:
+        network = catalog_network(conn, key=first.key)
+    songs = [node for node in network["nodes"] if node["kind"] == "song"]
+    assert len(songs) == 1
+    assert set(songs[0]["sources"]) == {"musicbrainz", "deezer"}

@@ -35,12 +35,8 @@
   positions never become invented chart ranks.
 - PostgreSQL owns metadata, crawl leases, rate budgets, dead letters and the
   transactional vector outbox. Qdrant is a rebuildable search index.
-- Artist identity groups are reversible derived mappings, backed by explicit
-  MusicBrainz/Wikidata provider links or exact shared provider/channel IDs.
-  Same names never prove equivalence; conflicting same-provider IDs stay apart.
-  Raw records/vectors and graph identities remain source-scoped. Search groups
-  artists after revision fencing and before limits, with provider attribution
-  and a raw-results opt-out. Rebuilds preserve operator link exclusions. Song identity groups (canonical_songs) follow the same rules: shared YouTube video IDs or MusicBrainz/Wikidata song links only, never titles.
+- Artist/song identity groups are reversible, evidence-only mappings; names
+  never merge. Search, entities and graphs consume them. See `OPERATIONS.md`.
 - Index acknowledgments are revision-fenced. Partial charts never overwrite
   richer lookup metadata. Responses, queries, expansion pages and imports have
   explicit budgets; exploration avoids a popularity-only starvation loop.
@@ -97,10 +93,10 @@ quantization or multi-million-item latency; verify those separately.
 - **Imported by:** none
 - **Live detail:** `npm run agents -- map catalog` (exports, line counts, cross-domain import edges).
 
-### Owned files (102)
+### Owned files (103)
 
 - `services/catalog/` `.dockerignore`, `.env.example`, `.gitignore`, `Dockerfile`, `OPERATIONS.md`, `README.md`, `SOURCES.md`, `compose.bridge.yml`, `compose.consumer.yml`, `compose.yml`, `package-lock.json`, `package.json`, `pyproject.toml`
-- `services/catalog/catalog/` `__init__.py`, `albums.py`, `api.py`, `atlas.py`, `bridge.py`, `browser.py`, `bulk_import.py`, `catalog_network.py`, `config.py`, `console.py`, `crawler.py`, `demand.py`, `discogs.py`, `discogs_import.py`, `embedding_map.py`, `graph.py`, `identity.py`, `importer.py`, `indexer.py`, `ingestion.py`, `main.py`, `model.py`, `musicbrainz_import.py`, `omdb_import.py`, `openwhyd.py`, `providers.py`, `public_sources.py`, `ranker.py`, `reconcile.py`, `schema-v10.sql`, `schema-v11.sql`, `schema-v2.sql`, `schema-v3.sql`, `schema-v4.sql`, `schema-v5.sql`, `schema-v6.sql`, `schema-v7.sql`, `schema-v8.sql`, `schema-v9.sql`, `schema.sql`, `snapshot.py`, `sources.py`, `store.py`, `telemetry.py`, `vectors.py`, `workers.py`, `youtube.py`
+- `services/catalog/catalog/` `__init__.py`, `albums.py`, `api.py`, `atlas.py`, `bridge.py`, `browser.py`, `bulk_import.py`, `catalog_network.py`, `config.py`, `console.py`, `crawler.py`, `demand.py`, `discogs.py`, `discogs_import.py`, `embedding_map.py`, `graph.py`, `identity.py`, `importer.py`, `indexer.py`, `ingestion.py`, `main.py`, `model.py`, `musicbrainz_import.py`, `omdb_import.py`, `openwhyd.py`, `providers.py`, `public_sources.py`, `ranker.py`, `reconcile.py`, `schema-v10.sql`, `schema-v11.sql`, `schema-v12.sql`, `schema-v2.sql`, `schema-v3.sql`, `schema-v4.sql`, `schema-v5.sql`, `schema-v6.sql`, `schema-v7.sql`, `schema-v8.sql`, `schema-v9.sql`, `schema.sql`, `snapshot.py`, `sources.py`, `store.py`, `telemetry.py`, `vectors.py`, `workers.py`, `youtube.py`
 - `services/catalog/catalog/static/` `api.html`, `clustering.worker.js`, `console.css`, `console.js`, `cytoscape.LICENSE.txt`, `cytoscape.min.js`, `data.css`, `data.html`, `data.js`, `embedding-atlas.LICENSE.txt`, `embedding-atlas.js`, `embedding-map.js`, `graph-layout.js`, `graph-view.js`, `index.html`
 - `services/catalog/scripts/` `build-atlas.mjs`
 - `services/catalog/tests/` `conftest.py`, `embedding-map.test.cjs`, `graph-layout.test.cjs`, `test_albums.py`, `test_atlas.py`, `test_bridge.py`, `test_browser.py`, `test_bulk_import.py`, `test_catalog_network.py`, `test_console.py`, `test_demand.py`, `test_discogs.py`, `test_embedding_map.py`, `test_graph.py`, `test_hosts.py`, `test_identity.py`, `test_model.py`, `test_openwhyd.py`, `test_pipeline.py`, `test_public_sources.py`, `test_reconcile.py`, `test_snapshot.py`, `test_sources.py`, `test_store.py`, `test_workers.py`, `test_youtube.py`

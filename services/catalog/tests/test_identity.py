@@ -307,31 +307,80 @@ def test_provider_attribution_is_bounded_even_with_many_storefront_rows(store):
         assert len(group["providers"]) == 100
         assert group["providers_truncated"]
 
-
-def song(source, identifier):
+def song_record(source, identifier, title="Same Song"):
     return replace(
-        artist(source, identifier, "Same Song"),
+        artist(source, identifier, title),
         key=entity_key("global", "song", identifier, source),
         kind="song",
     )
 
 
-def test_songs_reconcile_across_sources_only_on_exact_evidence(store):
-    video = "a" * 11
-    mb = song("musicbrainz", "11111111-1111-4111-8111-111111111111")
-    yt, ytm = song("youtube", video), song("ytmusic", video)
-    deezer, lookalike = song("deezer", "27"), song("deezer", "28")
-    ingest(store, mb, yt, ytm, deezer, lookalike)
-    link(store, mb, "deezer", "27", "song")
+MB_SONG = "11111111-1111-4111-8111-111111111111"
+
+
+def song_group_ids(store):
     with store.transaction() as conn:
         rows = conn.execute("SELECT identity,canonical_id FROM canonical_songs").fetchall()
-        groups = {row["identity"]: row["canonical_id"] for row in rows}
-        rebuild_artists(conn, "song")
-        rebuilt = conn.execute("SELECT identity,canonical_id FROM canonical_songs").fetchall()
-    assert groups["ytmusic:song:" + video] == "ytmusic:song:" + video
-    assert groups["deezer:song:27"] == min(
-        "deezer:song:27", "musicbrainz:song:" + mb.provider_id
-    )
-    assert groups["musicbrainz:song:" + mb.provider_id] == groups["deezer:song:27"]
+    return {row["identity"]: row["canonical_id"] for row in rows}
+
+
+def test_songs_reconcile_across_sources_only_on_exact_evidence(store):
+    video = "a" * 11
+    mb = song_record("musicbrainz", MB_SONG)
+    yt, ytm = song_record("youtube", video), song_record("ytmusic", video)
+    deezer, lookalike = song_record("deezer", "27"), song_record("deezer", "28")
+    ingest(store, mb, yt, ytm, deezer, lookalike)
+    assert len(set(song_group_ids(store).values())) == 4
+    link(store, mb, "deezer", "27", "song")
+    groups = song_group_ids(store)
+    assert groups["deezer:song:27"] == groups["musicbrainz:song:" + MB_SONG]
     assert groups["deezer:song:28"] == "deezer:song:28"
-    assert {r["identity"]: r["canonical_id"] for r in rebuilt} == groups
+    assert groups["ytmusic:song:" + video] == "ytmusic:song:" + video
+    with store.transaction() as conn:
+        grouped = artist_groups(conn, [yt.key, ytm.key, mb.key, deezer.key, lookalike.key])
+    assert grouped[yt.key]["canonical_id"] == grouped[ytm.key]["canonical_id"]
+    assert grouped[mb.key]["canonical_id"] == grouped[deezer.key]["canonical_id"]
+    assert {row["key"] for row in grouped[mb.key]["providers"]} == {mb.key, deezer.key}
+    assert grouped[lookalike.key]["canonical_id"] != grouped[mb.key]["canonical_id"]
+
+
+def test_song_rebuild_preserves_exclusions_and_conflicts(store):
+    mb = song_record("musicbrainz", MB_SONG)
+    deezer = song_record("deezer", "27")
+    other = song_record("deezer", "28")
+    ingest(store, mb, deezer, other)
+    link(store, mb, "deezer", "27", "song")
+    link(store, mb, "deezer", "28", "song")
+    with store.transaction() as conn:
+        statuses = {
+            row["identifier"]: row["canonical_status"]
+            for row in conn.execute("SELECT identifier,canonical_status FROM entity_links")
+        }
+    assert statuses == {"27": "accepted", "28": "conflict"}
+    with store.transaction() as conn:
+        conn.execute(
+            "UPDATE entity_links SET canonical_status='excluded' WHERE identifier='27'"
+        )
+        rebuild_artists(conn, "song")
+    groups = song_group_ids(store)
+    assert groups["deezer:song:27"] != groups["musicbrainz:song:" + MB_SONG]
+    assert groups["deezer:song:28"] == groups["musicbrainz:song:" + MB_SONG]
+
+
+def test_search_returns_one_attributed_result_for_a_linked_song(store, vectors, embeddings):
+    mb = song_record("musicbrainz", MB_SONG)
+    deezer = song_record("deezer", "27")
+    other = song_record("deezer", "28")
+    ingest(store, mb, deezer, other)
+    link(store, mb, "deezer", "27", "song")
+    index_batch(store, vectors, embeddings, store.claim("vector_outbox", 16))
+    with TestClient(create_app(store.settings, store, vectors, embeddings)) as client:
+        params = {"q": "Same Song", "kind": "song", "mode": "lexical"}
+        results = client.get("/v1/search", params=params).json()["results"]
+        assert len(results) == 2
+        linked = next(row for row in results if len(row["providers"]) == 2)
+        assert {row["key"] for row in linked["providers"]} == {mb.key, deezer.key}
+        raw = client.get("/v1/search", params={**params, "group_artists": "false"}).json()
+        assert len(raw["results"]) == 3
+        detail = client.get(f"/v1/entities/{deezer.key}").json()
+        assert {row["key"] for row in detail["providers"]} == {mb.key, deezer.key}
