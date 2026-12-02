@@ -187,6 +187,9 @@ def test_deezer_album_expansion_preserves_artist_and_album_relationships():
         },
     )
     assert result.pages == [("deezer-tracks", "album", "12", 1)]
+    assert result.track_orders == [
+        ("deezer:global:album:12", 2, [("deezer:global:song:123", None, 1)])
+    ]
     result = parse(
         job("deezer", "album", "12", "deezer-tracks", 1),
         {
@@ -194,6 +197,9 @@ def test_deezer_album_expansion_preserves_artist_and_album_relationships():
         },
     )
     assert result.entities[0].album_keys == ("deezer:global:album:12",)
+    assert result.track_orders == [
+        ("deezer:global:album:12", None, [("deezer:global:song:124", None, 2)])
+    ]
     with pytest.raises(ValueError, match="budget"):
         parse(
             job("deezer", "artist", "9", "deezer-albums", 10000),

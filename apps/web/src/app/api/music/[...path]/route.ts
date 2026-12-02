@@ -13,6 +13,8 @@ import { toTrackView } from "@mint/core/views";
 import { validConsumerMutation } from "@/lib/native-context";
 import { rateLimit } from "@/lib/rate-limit";
 import { changeTrackSource, trackSourceState } from "@/lib/track-sources";
+import { followSavedAlbum, isAlbumSaved, listSavedAlbums, saveAlbum, unsaveAlbum } from "@/lib/saved-albums";
+import { after } from "next/server";
 
 export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ path: string[] }> };
@@ -107,6 +109,21 @@ async function handle(request: Request, context: Context) {
       if (method === "DELETE") {
         await db.delete(musicLikes).where(and(eq(musicLikes.userId, user.id), eq(musicLikes.trackId, id!)));
         return json({ ok: true });
+      }
+    } else if (resource === "albums") {
+      if (!id && method === "GET") return json({ albums: await listSavedAlbums(user.id) });
+      const albumId = z.string().trim().min(4).max(4000).regex(/^al_[A-Za-z0-9_-]+$/, "Choose a valid album.").parse(id);
+      if (!action && method === "GET") return json({ saved: await isAlbumSaved(user.id, albumId) });
+      if (!action && method === "PUT") {
+        if (!(await rateLimit(`album-save:${user.id}`, 20, 600))) throw new MusicError("Too many albums saved at once. Slow down a little.", 429);
+        const result = await saveAlbum(user.id, albumId);
+        if (result.hydrating) after(() => followSavedAlbum(user.id, albumId).catch((error: unknown) =>
+          console.error("Saved album follow-up failed", error instanceof Error ? error.message : "Unknown failure")));
+        return json({ saved: true, ...result });
+      }
+      if (!action && method === "DELETE") {
+        await unsaveAlbum(user.id, albumId);
+        return json({ saved: false });
       }
     } else if (resource === "exclusions") {
       uuid(id);

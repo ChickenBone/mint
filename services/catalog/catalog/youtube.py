@@ -29,6 +29,23 @@ class Discovery:
     pages: list[tuple[str, str, str, int]] = field(default_factory=list)
     links: list[tuple[str, str, str, str, str]] = field(default_factory=list)
     annotations: list[tuple[str, dict]] = field(default_factory=list)
+    # (album key, source-reported track count or None, [(song key, disc or None, position)])
+    track_orders: list[tuple[str, int | None, list[tuple[str, int | None, int]]]] = field(
+        default_factory=list
+    )
+
+
+def track_number(value, fallback: int) -> int:
+    """A source's explicit 1-based track number, else the row's order in the source listing."""
+    if isinstance(value, str) and value.isdigit():
+        value = int(value)
+    return value if type(value) is int and 1 <= value <= 10000 else fallback
+
+
+def track_count(value) -> int | None:
+    if isinstance(value, str) and value.isdigit():
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 10000 else None
 
 
 def ytm_entity(kind: str, row: dict, quality: int = 0) -> Entity:
@@ -129,18 +146,22 @@ def parse_ytmusic(job: dict, payload: dict) -> Discovery:
         rows = payload["tracks"]
         if not isinstance(rows, list) or len(rows) > 200:
             raise ValueError("YouTube Music album exceeds track budget")
-        for row in rows:
+        tracks = []
+        for index, row in enumerate(rows):
             if row.get("videoId"):
-                result.entities.append(
-                    ytm_entity(
-                        "song",
-                        {
-                            **row,
-                            "artists": row.get("artists") or payload.get("artists", []),
-                            "album": {"id": album.provider_id, "name": album.title},
-                        },
-                    )
+                song = ytm_entity(
+                    "song",
+                    {
+                        **row,
+                        "artists": row.get("artists") or payload.get("artists", []),
+                        "album": {"id": album.provider_id, "name": album.title},
+                    },
                 )
+                result.entities.append(song)
+                tracks.append((song.key, None, track_number(row.get("trackNumber"), index + 1)))
+        result.track_orders.append(
+            (album.key, track_count(payload.get("trackCount")) or len(rows), tracks)
+        )
     elif task == "ytm-artist":
         result.entities.append(
             ytm_entity(

@@ -55,14 +55,15 @@ below: the base catalog Compose file alone does **not** forward this variable
 from `.env` into search. Mint's catalog overlay forwards it to web and worker.
 Keep MusicBrainz ingestion enabled.
 
-An explicitly requested catalog-only song may wait up to **24 elapsed hours**
-from its first identity attempt, across delayed jobs and worker retries.
-Retries start at 30 seconds and double to a 30-minute cap; a longer Retry-After
-takes precedence. The persisted attempt count survives worker restarts. No retry
-is scheduled past the 24-hour deadline, and expiry performs no catalog or audio
-lookup. Crawler pacing remains authoritative; no audio lookup starts before a
-compatible recording identity is resolved. Expiry or ambiguity requires
-review/retry rather than a guessed download.
+An explicitly requested catalog-only song uses the normal acquisition pipeline.
+Missing or ambiguous MusicBrainz identity does not block YouTube source scoring:
+artist/title/version, source type and supporting duration evidence determine
+whether audio can be acquired safely. The worker never pins an arbitrary catalog
+edition. Eligible artist-associated official audio can identify a source without
+an expected length; independent-channel duration consensus may support Topic or
+lyric audio. The selected length survives retries and is checked against downloaded
+media. Catalog and provider backoff remain authoritative; unavailable metadata
+with insufficient independent audio evidence retries instead of guessing.
 
 For local development, create the catalog's private Compose stack and set
 `MINT_CATALOG_URL=http://localhost:8097` in Mint's root `.env`:
@@ -864,6 +865,11 @@ Relevance rank is not popularity; lyrics without a validated count cannot win.
 An official title or VEVO channel alone is not proof: identity, channel
 association, version and duration evidence must also pass. Metadata is not an
 audio-content analysis or a provider verified-channel badge.
+Catalog entries sometimes retain only the primary artist. Featured upload credits
+can fill that gap only with near-exact supporting length; explicit requested guests
+must still match. Three independent channels agreeing on length can corroborate
+low-reach lyric audio without a MusicBrainz ID. Duplicate channels and conflicting
+guest credits cannot supply that consensus, and clean editions remain separate.
 Music videos (even same-duration official/VEVO videos), previews, visualizers,
 intros/outros/skits and different editions (including slowed, sped-up and
 chopped-and-screwed versions) are rejected before and after optional
@@ -875,7 +881,8 @@ seconds; lyric presentations retain a 2.5-second bound.
 The source must always have a known positive duration. An unknown catalog
 duration is allowed without catalog length evidence only with unambiguous
 artist/title/version evidence from artist-associated official/VEVO audio.
-Topic and lyric sources require catalog duration evidence: channel names alone
+Topic and lyric sources require supporting duration evidence from the catalog or
+a clear length consensus across independent channels; channel names alone
 cannot distinguish namesake or impersonating Topic uploads. When an imported
 song has several exact-identity official, non-video catalog recordings,
 Mint can use their distinct lengths without claiming a unique recording ID.
@@ -884,8 +891,9 @@ live/remix and other secondary release types cannot. Catalog `video:true`
 recordings never contribute audio evidence, even on an Official release.
 Version qualifiers in catalog disambiguation are checked as well as titles.
 Every candidate must match one of those lengths; an eligible lyric source still
-needs validated views. The nearest supporting catalog length is saved only
-after selection so local verification and remote handoff enforce the same bound.
+needs validated views. The nearest supporting catalog length, or the verified
+selected-source length when none exists, is saved after selection so local
+verification and remote handoff enforce the same bound.
 After source tier,
 studio audio ties prefer closest duration, then validated views; the worker
 uses provider relevance position as its final deterministic tie-breaker.
@@ -899,8 +907,8 @@ better source. Without an eligible completed candidate, provider failure stays
 retryable and is not reported as "no eligible source." Revoked/refused account
 access still requires reconnecting; it cannot reuse earlier account results.
 MusicBrainz outages do not block independently sufficient official/VEVO audio
-evidence. If catalog duration evidence is needed and unavailable, matching
-retries instead of weakening the Topic/lyric rules. Structured catalog credits
+evidence. If supporting duration evidence is unavailable, matching retries
+instead of weakening the Topic/lyric rules. Structured catalog credits
 and known aliases accommodate collaboration punctuation and "and" separators,
 while complete band names and guest/version checks remain intact. Similar
 lengths alone cannot distinguish solo and featured editions.

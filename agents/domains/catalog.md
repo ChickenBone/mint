@@ -77,8 +77,8 @@
 - `/data` reads only allowlisted catalog tables/the configured Qdrant collection.
   Retain bounded keyset/scroll paging, independent errors and raw JSON precision.
   No arbitrary SQL, database writes or connection disclosure.
-- `/v1/demand`: anonymous, token-gated hints. Recording imports retain an hourly
-  success cache, leases and retry backoff.
+- `/v1/demand`, `/v1/albums/hydrate` (4 keys max, source order): token-gated.
+  Imports keep an hourly success cache, leases, backoff.
 
 ## Validation
 
@@ -97,13 +97,13 @@ quantization or multi-million-item latency; verify those separately.
 - **Imported by:** none
 - **Live detail:** `npm run agents -- map catalog` (exports, line counts, cross-domain import edges).
 
-### Owned files (99)
+### Owned files (102)
 
 - `services/catalog/` `.dockerignore`, `.env.example`, `.gitignore`, `Dockerfile`, `OPERATIONS.md`, `README.md`, `SOURCES.md`, `compose.bridge.yml`, `compose.consumer.yml`, `compose.yml`, `package-lock.json`, `package.json`, `pyproject.toml`
-- `services/catalog/catalog/` `__init__.py`, `api.py`, `atlas.py`, `bridge.py`, `browser.py`, `bulk_import.py`, `catalog_network.py`, `config.py`, `console.py`, `crawler.py`, `demand.py`, `discogs.py`, `discogs_import.py`, `embedding_map.py`, `graph.py`, `identity.py`, `importer.py`, `indexer.py`, `ingestion.py`, `main.py`, `model.py`, `musicbrainz_import.py`, `omdb_import.py`, `openwhyd.py`, `providers.py`, `public_sources.py`, `ranker.py`, `reconcile.py`, `schema-v10.sql`, `schema-v2.sql`, `schema-v3.sql`, `schema-v4.sql`, `schema-v5.sql`, `schema-v6.sql`, `schema-v7.sql`, `schema-v8.sql`, `schema-v9.sql`, `schema.sql`, `snapshot.py`, `sources.py`, `store.py`, `telemetry.py`, `vectors.py`, `workers.py`, `youtube.py`
+- `services/catalog/catalog/` `__init__.py`, `albums.py`, `api.py`, `atlas.py`, `bridge.py`, `browser.py`, `bulk_import.py`, `catalog_network.py`, `config.py`, `console.py`, `crawler.py`, `demand.py`, `discogs.py`, `discogs_import.py`, `embedding_map.py`, `graph.py`, `identity.py`, `importer.py`, `indexer.py`, `ingestion.py`, `main.py`, `model.py`, `musicbrainz_import.py`, `omdb_import.py`, `openwhyd.py`, `providers.py`, `public_sources.py`, `ranker.py`, `reconcile.py`, `schema-v10.sql`, `schema-v11.sql`, `schema-v2.sql`, `schema-v3.sql`, `schema-v4.sql`, `schema-v5.sql`, `schema-v6.sql`, `schema-v7.sql`, `schema-v8.sql`, `schema-v9.sql`, `schema.sql`, `snapshot.py`, `sources.py`, `store.py`, `telemetry.py`, `vectors.py`, `workers.py`, `youtube.py`
 - `services/catalog/catalog/static/` `api.html`, `clustering.worker.js`, `console.css`, `console.js`, `cytoscape.LICENSE.txt`, `cytoscape.min.js`, `data.css`, `data.html`, `data.js`, `embedding-atlas.LICENSE.txt`, `embedding-atlas.js`, `embedding-map.js`, `graph-layout.js`, `graph-view.js`, `index.html`
 - `services/catalog/scripts/` `build-atlas.mjs`
-- `services/catalog/tests/` `conftest.py`, `embedding-map.test.cjs`, `graph-layout.test.cjs`, `test_atlas.py`, `test_bridge.py`, `test_browser.py`, `test_bulk_import.py`, `test_catalog_network.py`, `test_console.py`, `test_demand.py`, `test_discogs.py`, `test_embedding_map.py`, `test_graph.py`, `test_hosts.py`, `test_identity.py`, `test_model.py`, `test_openwhyd.py`, `test_pipeline.py`, `test_public_sources.py`, `test_reconcile.py`, `test_snapshot.py`, `test_sources.py`, `test_store.py`, `test_workers.py`, `test_youtube.py`
+- `services/catalog/tests/` `conftest.py`, `embedding-map.test.cjs`, `graph-layout.test.cjs`, `test_albums.py`, `test_atlas.py`, `test_bridge.py`, `test_browser.py`, `test_bulk_import.py`, `test_catalog_network.py`, `test_console.py`, `test_demand.py`, `test_discogs.py`, `test_embedding_map.py`, `test_graph.py`, `test_hosts.py`, `test_identity.py`, `test_model.py`, `test_openwhyd.py`, `test_pipeline.py`, `test_public_sources.py`, `test_reconcile.py`, `test_snapshot.py`, `test_sources.py`, `test_store.py`, `test_workers.py`, `test_youtube.py`
 
 ### Validate
 

@@ -427,6 +427,82 @@ export async function reconcileCatalogRecording(query: { title: string; artist: 
   }
 }
 
+export type CatalogAlbumStatus = "complete" | "hydrating" | "partial" | "empty";
+export interface CatalogAlbumTrack {
+  key: string; source: string; providerId: string; title: string; artist: string;
+  disc: number | null; position: number | null; durationSec: number | null;
+}
+export interface CatalogAlbumTracklist {
+  key: string; title: string; artist: string; status: CatalogAlbumStatus;
+  expected: number | null; observed: number; truncated: boolean; tracks: CatalogAlbumTrack[];
+}
+export type CatalogHydrate =
+  | { status: "ok"; albums: CatalogAlbumTracklist[]; missing: string[] }
+  | CatalogNotConfigured | CatalogUnavailable;
+
+const hydrateTrackSchema = z.object({
+  key: z.string().min(1).max(200), source: z.string().min(1).max(40), provider_id: z.string().min(1).max(200),
+  title: z.string().max(500), artist: z.string().max(500),
+  disc: z.number().int().min(1).max(100).nullable(), position: z.number().int().min(1).max(10_000).nullable(),
+  duration_ms: z.number().nullable().optional(),
+});
+const hydrateAlbumSchema = z.object({
+  key: z.string().min(1).max(200), title: z.string().max(500), artist: z.string().max(500),
+  status: z.enum(["complete", "hydrating", "partial", "empty"]),
+  expected: z.number().int().min(0).max(10_000).nullable(), observed: z.number().int().min(0).max(10_000),
+  tracks: z.array(z.unknown()).max(200), tracks_truncated: z.boolean(),
+});
+const hydrateSchema = z.object({
+  albums: z.array(z.unknown()).max(4), missing: z.array(z.string().max(200)).max(4),
+});
+
+/**
+ * `POST /v1/albums/hydrate`: schedules each album's source lookup at P0 and returns its tracklist in source
+ * order, waiting up to `waitMs` for pending lookups. Authenticated with the demand token.
+ */
+export async function hydrateCatalogAlbums(keys: string[], options: CatalogRequestOptions & { waitMs?: number } = {}):
+Promise<CatalogHydrate> {
+  const unique = [...new Set(keys)];
+  if (!unique.length || unique.length > 4 || unique.some((key) => !key || key.length > 150 || /[\s/?#]/.test(key))) {
+    throw new RangeError("Hydrate 1 to 4 valid catalog album keys.");
+  }
+  options.signal?.throwIfAborted();
+  const base = endpoint(options);
+  if (!(base instanceof URL)) return base;
+  const token = (options.env ?? process.env)[CATALOG_DEMAND_TOKEN_ENV]?.trim();
+  if (!token || !/^[\x21-\x7e]{32,256}$/.test(token)) return { status: "not_configured" };
+  const waitMs = Math.min(5_000, Math.max(0, Math.trunc(options.waitMs ?? 0)));
+  try {
+    const raw = await getJson(new URL("/v1/albums/hydrate", base),
+      { ...options, timeoutMs: Math.max(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, waitMs + DEFAULT_TIMEOUT_MS) },
+      true, { keys: unique, wait_ms: waitMs }, `Bearer ${token}`);
+    // An older catalog without the endpoint answers 404: treat it as not configured so callers fall back.
+    if (raw === undefined) return { status: "not_configured" };
+    const body = hydrateSchema.parse(raw);
+    const albums = body.albums.map((value) => {
+      const album = hydrateAlbumSchema.parse(value);
+      const tracks = album.tracks.flatMap((value): CatalogAlbumTrack[] => {
+        const row = hydrateTrackSchema.safeParse(value);
+        if (!row.success) return [];
+        const duration = row.data.duration_ms;
+        return [{
+          key: row.data.key, source: row.data.source, providerId: row.data.provider_id, title: row.data.title,
+          artist: row.data.artist, disc: row.data.disc, position: row.data.position,
+          durationSec: typeof duration === "number" && Number.isInteger(duration) && duration > 0 && duration <= MAX_DURATION_MS
+            ? Math.round(duration / 1000) || null : null,
+        }];
+      });
+      return {
+        key: album.key, title: album.title, artist: album.artist, status: album.status,
+        expected: album.expected, observed: album.observed, truncated: album.tracks_truncated, tracks,
+      };
+    });
+    return { status: "ok", albums, missing: body.missing };
+  } catch (error) {
+    return unavailable(error, options);
+  }
+}
+
 export type CatalogDemand =
   | { type: "search"; query: string }
   | { type: "artist"; artist: string }

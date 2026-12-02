@@ -5,6 +5,7 @@ import { trackAnalysisResponseSchema } from "./analysis";
 import { connectionErrorMessage, nativeTokenSchema, normalizeServerUrl } from "./auth";
 import { catalogPageSchema, queuePageSchema, type QueueEdit, type PlayerCollection } from "./playback";
 import {
+  albumSaveStateSchema, savedAlbumListSchema,
   browseCategoryPageSchema, catalogCollectionResponseSchema, catalogSearchResponseSchema, chartListSchema, chartPageSchema, collectionDetailSchema,
   collectionListSchema, collectionRecordSchema, discoverySchema, historySchema, type BrowseFacet,
   lyricsResponseSchema, offlineEntitlementSchema, preferencesSchema, requestRecordingInputSchema,
@@ -139,6 +140,12 @@ export class MintApi {
   }
   likes(signal?: AbortSignal) {
     return this.request("music/likes", z.object({ tracks: z.array(z.object({ track: trackViewSchema })) }), { signal });
+  }
+  savedAlbums(signal?: AbortSignal) { return this.request("music/albums", savedAlbumListSchema, { signal }); }
+  albumSaved(id: string, signal?: AbortSignal) { return this.request(`music/albums/${encodeURIComponent(id)}`, albumSaveStateSchema, { signal }); }
+  /** Saving adds the album to Your Library and queues its songs for import; songs are not liked. */
+  setAlbumSaved(id: string, saved: boolean) {
+    return this.request(`music/albums/${encodeURIComponent(id)}`, albumSaveStateSchema, { method: saved ? "PUT" : "DELETE" });
   }
   setLike(id: string, liked: boolean) { return this.request(`music/likes/${id}`, okSchema, { method: liked ? "PUT" : "DELETE" }); }
   trackSource(id: string, signal?: AbortSignal) { return this.request(`music/sources/${id}`, trackSourceStateSchema, { signal }); }

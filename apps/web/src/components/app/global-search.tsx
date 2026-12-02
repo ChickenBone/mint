@@ -59,7 +59,7 @@ type ResultFilter = typeof resultFilters[number];
 const songRowClass = "group flex min-h-16 items-center gap-3 rounded-control px-2 py-2 hover:bg-hover focus-within:bg-hover";
 const songActionClass = "grid size-11 shrink-0 place-items-center rounded-full text-muted hover:bg-line hover:text-fg focus-visible:outline-2 focus-visible:outline-mint disabled:opacity-40";
 
-function isCatalogSearchSong(value: unknown): value is CatalogSearchSong {
+export function isCatalogSearchSong(value: unknown): value is CatalogSearchSong {
   return !!value && typeof value === "object" && typeof (value as CatalogSearchSong).key === "string" &&
     typeof (value as CatalogSearchSong).source === "string" && typeof (value as CatalogSearchSong).title === "string" &&
     typeof (value as CatalogSearchSong).artist === "string" &&

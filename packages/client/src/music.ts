@@ -83,11 +83,38 @@ export const catalogCollectionAlbumSchema = z.object({
   verifiedReleaseGroupId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/).optional(),
 });
 export type CatalogCollectionAlbum = z.infer<typeof catalogCollectionAlbumSchema>;
-/** Catalog songs for an artist or album page that the library cannot play yet, plus correlated albums not imported. */
+/** A catalog song without a MusicBrainz recording; its token requests it by catalog key. */
+export const catalogSongItemSchema = recordingSearchItemSchema.extend({
+  id: z.string().min(1).max(150), key: z.string().min(1).max(150), source: z.string().min(1).max(50),
+});
+export type CatalogSongItem = z.infer<typeof catalogSongItemSchema>;
+export const catalogAlbumCompletenessSchema = z.object({
+  status: z.enum(["complete", "hydrating", "partial", "empty"]),
+  expected: z.number().int().min(0).max(10_000).nullable(), observed: z.number().int().min(0).max(10_000),
+});
+export type CatalogAlbumCompleteness = z.infer<typeof catalogAlbumCompletenessSchema>;
+/** Albums saved to Your Library. Saving queues the album's songs for import without liking them. */
+export const savedAlbumSchema = z.object({
+  id: z.string(), title: z.string(), artist: z.string(), artworkUrl: z.string().nullable(), savedAt: z.string(),
+});
+export type SavedAlbum = z.infer<typeof savedAlbumSchema>;
+export const savedAlbumListSchema = z.object({ albums: z.array(savedAlbumSchema) });
+export const albumSaveStateSchema = z.object({
+  saved: z.boolean(), queued: z.number().int().optional(), importing: z.number().int().optional(),
+  failed: z.number().int().optional(), hydrating: z.boolean().optional(),
+});
+export type AlbumSaveState = z.infer<typeof albumSaveStateSchema>;
+
+/** Catalog songs for an artist or album page that the library cannot play yet, plus correlated albums not imported.
+ * Album pages add the catalog listing's completeness and `order`: owned library track IDs plus item and song IDs, in
+ * source track order, so clients can render the album as one list. */
 export const catalogCollectionResponseSchema = z.object({
   items: z.array(recordingSearchItemSchema).max(100),
+  songs: z.array(catalogSongItemSchema).max(100).optional().default([]),
   albums: z.array(catalogCollectionAlbumSchema).max(50).optional().default([]),
   catalog: catalogCoverageSchema,
+  completeness: catalogAlbumCompletenessSchema.nullable().optional(),
+  order: z.array(z.string().min(1).max(150)).max(200).optional(),
 });
 export type CatalogCollectionResponse = z.infer<typeof catalogCollectionResponseSchema>;
 export const searchRequestStatusSchema = z.enum(["active", "closed", "cancelled"]);

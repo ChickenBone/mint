@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { catalogOrigin, catalogTextMatches, createCatalogDemandQueue, foldCatalogText, lookupCatalogEntity, searchCatalog,
+import { catalogOrigin, catalogTextMatches, createCatalogDemandQueue, foldCatalogText, hydrateCatalogAlbums, lookupCatalogEntity, searchCatalog,
   requestCatalogRecordingMetadata, type CatalogRequestOptions } from "./catalog-client";
 
 const ORIGIN = "http://catalog.test:8080";
@@ -289,6 +289,34 @@ test("the client only ever reads allowlisted catalog paths", async () => {
   await searchCatalog("fake love", options);
   await lookupCatalogEntity(`musicbrainz:global:song:${MBID}`, options);
   assert.ok(calls.every(({ url }) => url.origin === ORIGIN && /^\/v1\/(search|entities\/[^/]+)$/.test(url.pathname)));
+});
+
+test("album hydration is authenticated, keeps source order and falls back on an older catalog", async () => {
+  const token = "fixture-demand-token-at-least-32-characters";
+  const options = { env: { ...env, CATALOG_DEMAND_TOKEN: token }, log: () => undefined };
+  const album = "deezer:global:album:1";
+  const track = (position: number | null, extra: Record<string, unknown> = {}) => ({
+    key: `deezer:global:song:${position ?? 0}`, source: "deezer", provider_id: String(position ?? 0), title: `Track ${position}`,
+    artist: "Mint Fixture", album: "Fixture", url: null, disc: position ? 1 : null, position, duration_ms: 181_400, ...extra,
+  });
+  const { fetcher, calls } = recorder(() => Response.json({
+    albums: [{ key: album, source: "deezer", title: "Fixture", artist: "Mint Fixture", url: null, expected: 3, observed: 2,
+      status: "hydrating", tracks: [track(1), track(2, { duration_ms: -1 }), track(null), { key: "malformed" }], tracks_truncated: false }],
+    missing: ["deezer:global:album:2"],
+  }));
+  const result = await hydrateCatalogAlbums([album, album, "deezer:global:album:2"], { ...options, fetcher, waitMs: 9_999 });
+  assert.equal(calls[0]!.url.href, `${ORIGIN}/v1/albums/hydrate`);
+  assert.equal(new Headers(calls[0]!.init.headers).get("authorization"), `Bearer ${token}`);
+  assert.deepEqual(JSON.parse(String(calls[0]!.init.body)), { keys: [album, "deezer:global:album:2"], wait_ms: 5_000 });
+  assert.equal(result.status, "ok");
+  if (result.status !== "ok") return;
+  assert.deepEqual(result.missing, ["deezer:global:album:2"]);
+  assert.deepEqual(result.albums[0]!.tracks.map((row) => [row.position, row.durationSec]), [[1, 181], [2, null], [null, 181]]);
+  assert.equal(result.albums[0]!.status, "hydrating");
+  assert.deepEqual(await hydrateCatalogAlbums([album], { env, fetcher }), { status: "not_configured" });
+  assert.deepEqual(await hydrateCatalogAlbums([album], { ...options, fetcher: async () => new Response(null, { status: 404 }) }),
+    { status: "not_configured" });
+  for (const bad of [[], ["a/b"], ["1", "2", "3", "4", "5"]]) await assert.rejects(hydrateCatalogAlbums(bad, options), RangeError);
 });
 
 const DEMAND_TOKEN = "d".repeat(40);

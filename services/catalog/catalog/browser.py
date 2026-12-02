@@ -29,6 +29,8 @@ TABLES = {
         ("identifier", "text"),
     ),
     "entity_annotations": (("key", "text"),),
+    "album_tracks": (("album_key", "text"), ("song_key", "text")),
+    "album_tracklists": (("album_key", "text"),),
     "canonical_artists": (("identity", "text"),),
     "source_metrics": (("source", "text"),),
     "source_controls": (("source", "text"),),

@@ -383,6 +383,10 @@
         "apps/web/src/components/app/recommendation-shelf.tsx",
         "apps/web/src/components/app/playlist-toggle.tsx",
         "apps/web/src/components/app/track-music-actions.tsx",
+        "apps/web/src/lib/saved-albums.ts",
+        "apps/web/src/components/app/save-album-button.tsx",
+        "apps/web/src/components/app/saved-albums.tsx",
+        "apps/web/tests/saved-albums.test.ts",
         "apps/web/src/app/app/collection/**",
         "apps/web/src/app/app/collections/**",
         "apps/web/src/app/app/playlists/**",
@@ -394,7 +398,8 @@
         "apps/web/tests/music-gestures.test.ts",
         "packages/core/src/music.ts",
         "packages/core/src/db/music.ts",
-        "packages/core/migrations/0006_music.sql"
+        "packages/core/migrations/0006_music.sql",
+        "packages/core/migrations/0022_saved_albums.sql"
       ]
     },
     {
@@ -498,7 +503,6 @@
         "apps/worker/src/jobs/acquire.ts",
         "apps/worker/src/jobs/finalize.ts",
         "apps/worker/src/jobs/search-request-enrichment.ts",
-        "apps/worker/src/jobs/catalog-request.ts",
         "apps/worker/src/jobs/torbox-bridge*.ts",
         "apps/worker/src/jobs/media.integration.test.ts",
         "apps/worker/src/services/torbox*.ts",

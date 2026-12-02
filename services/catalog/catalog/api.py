@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from catalog import albums as album_tracklists
 from catalog import demand as demand_hints
 from catalog.config import Settings, allowed_hosts
 from catalog.indexer import VECTOR_ERRORS
@@ -68,6 +69,7 @@ def create_app(
 
     capacity = threading.BoundedSemaphore(8)
     demand_limit = demand_hints.RateLimit()
+    hydrate_limit = demand_hints.RateLimit(240)
 
     @app.middleware("http")
     async def headers(request, call_next):
@@ -238,6 +240,25 @@ def create_app(
             return {"queued": demand_hints.record(app.state.store, batch)}
         except psycopg.Error as error:
             log.exception("demand_record_failed")
+            raise HTTPException(503, "Metadata database unavailable") from error
+
+    @app.post("/v1/albums/hydrate")
+    def hydrate_albums(
+        request: album_tracklists.Hydrate,
+        authorization: Annotated[str | None, Header(max_length=300)] = None,
+    ):
+        token = app.state.store.settings.demand_token
+        if not token:
+            raise HTTPException(404, "Not Found")
+        supplied = (authorization or "").encode()
+        if not secrets.compare_digest(supplied, f"Bearer {token}".encode()):
+            raise HTTPException(401, "Invalid demand token")
+        if not hydrate_limit.allow():
+            raise HTTPException(429, "Hydration rate limit reached", headers={"Retry-After": "30"})
+        try:
+            return album_tracklists.hydrate(app.state.store, request)
+        except psycopg.Error as error:
+            log.exception("album_hydrate_failed")
             raise HTTPException(503, "Metadata database unavailable") from error
 
     from catalog.console import router

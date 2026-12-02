@@ -42,6 +42,6 @@ export function nativeRouteAllowed(path: string[], method: string) {
   if (key === "browse" || key === "charts") return method === "GET";
   if (path[0] === "music" && path[1] === "sources") return path.length === 3 && (method === "GET" || method === "POST");
   if (path[0] !== "music" || path.length > 4) return false;
-  if (!["collections", "folders", "preferences", "history", "likes", "exclusions", "discover", "library"].includes(path[1] ?? "")) return false;
+  if (!["collections", "folders", "preferences", "history", "likes", "exclusions", "discover", "library", "albums"].includes(path[1] ?? "")) return false;
   return ["GET", "POST", "PATCH", "PUT", "DELETE"].includes(method);
 }

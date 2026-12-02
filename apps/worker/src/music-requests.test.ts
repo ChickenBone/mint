@@ -13,172 +13,103 @@ import { classifyRequestedVideo } from "./services/matching-classifier";
 import { wireIntegrations } from "./integrations";
 import { log } from "./log";
 import { audioCandidate, findRequestedVideo, sameRequestedVersion, selectRequestedVideo, validateRequestedVideo, videosById, type YtVideo } from "./services/youtube";
-import { resolveCatalogSongIdentity } from "./jobs/catalog-request";
-
-test("catalog import identity waits for ingestion, preserves rate limits, then resolves only one corroborated recording", async () => {
-  const recordingId = "00000000-0000-4000-8000-000000000001";
-  const otherId = "00000000-0000-4000-8000-000000000002";
-  const source = { key: "deezer:global:song:1", source: "deezer", country: "global", kind: "song", provider_id: "1",
-    title: "First Light", artist: "Mint Fixture", album: "Browser Sessions" };
-  const canonical = { ...source, key: `musicbrainz:global:song:${recordingId}`, source: "musicbrainz", provider_id: recordingId };
-  const wanted = { catalogSongKey: source.key, title: source.title, artist: source.artist, album: source.album, durationSec: null };
-  let mode = "empty", demands = 0;
-  const fetcher: typeof fetch = async (input, init) => {
-    const url = new URL(String(input));
-    assert.equal(url.origin, "http://catalog.fixture", "identity matching and enrichment must stay behind the catalog");
-    if (url.pathname === "/v1/demand") {
-      demands++;
-      assert.equal(init?.method, "POST");
-      assert.deepEqual(JSON.parse(String(init?.body)), { signals: [{ type: "recording", title: source.title, artist: source.artist }] });
-      if (mode === "busy") return new Response(null, { status: 429, headers: { "retry-after": "45" } });
-      return Response.json({ queued: 1 });
-    }
-    if (mode === "outage") return new Response(null, { status: 503, headers: { "retry-after": "45" } });
-    if (url.pathname === "/v1/search") return Response.json({ mode: "lexical", has_more: mode === "truncated",
-      results: ["empty", "busy"].includes(mode) ? [] : mode === "ambiguous"
-        ? [canonical, { ...canonical, key: `musicbrainz:global:song:${otherId}`, provider_id: otherId }]
-        : mode === "many" ? Array.from({ length: 9 }, (_, index) => ({ ...canonical,
-          key: `musicbrainz:global:song:00000000-0000-4000-8000-00000000000${index}`,
-          provider_id: `00000000-0000-4000-8000-00000000000${index}` })) : [canonical] });
-    const key = decodeURIComponent(url.pathname.slice("/v1/entities/".length));
-    if (key === source.key) return Response.json({ entity: source, annotations: mode === "unknown-length" ? {} : { duration_ms: 181000 } });
-    return Response.json({ entity: key === canonical.key ? canonical : { ...canonical, key, provider_id: otherId },
-      annotations: { duration_ms: mode === "wrong-length" ? 240000 : 181000,
-        ...(mode === "incomplete" ? {} : { video: mode === "video" }),
-        disambiguation: mode === "live" ? "live version" : "" } });
-  };
-  const options = { env: { MINT_CATALOG_URL: "http://catalog.fixture", CATALOG_DEMAND_TOKEN: "fixture-demand-token-at-least-32-characters" },
-    fetcher, log: () => undefined };
-  assert.deepEqual(await resolveCatalogSongIdentity(wanted, options), { status: "waiting", retryAfterSeconds: null });
-  assert.equal(demands, 1);
-  mode = "busy";
-  assert.deepEqual(await resolveCatalogSongIdentity(wanted, options), { status: "waiting", retryAfterSeconds: 45 });
-  mode = "resolved";
-  assert.deepEqual(await resolveCatalogSongIdentity(wanted, options), { status: "resolved", recordingId, durationSec: 181 });
-  mode = "unknown-length";
-  assert.equal((await resolveCatalogSongIdentity(wanted, options)).status, "resolved", "one exact album corroborates an explicitly selected version");
-  for (mode of ["video", "live", "wrong-length", "incomplete"]) {
-    assert.equal((await resolveCatalogSongIdentity(wanted, options)).status, "waiting", mode);
-  }
-  for (mode of ["ambiguous", "truncated", "many"]) {
-    assert.deepEqual(await resolveCatalogSongIdentity(wanted, options), { status: "ambiguous" }, mode);
-  }
-  mode = "outage";
-  const before = demands;
-  assert.deepEqual(await resolveCatalogSongIdentity(wanted, options), { status: "waiting", retryAfterSeconds: 45 });
-  assert.equal(demands, before, "a read outage must not trigger extra ingestion or an upstream fallback");
-});
-
-test("catalog imports back off exponentially across restarts, honor Retry-After and expire after 24 hours without audio lookup", () => {
+test("catalog-only imports reach the real YouTube scorer without a recording choice or catalog deadline", () => {
   execFileSync(process.execPath, ["--experimental-test-module-mocks", "--import", "tsx", "--input-type=module", "-e", `
     import assert from "node:assert/strict";
     import {mock} from "node:test";
     import * as database from "@mint/core/db";
     process.env.INDEX_EXISTING_LIBRARY="false";
-    const track={id:"fixture",catalogSongKey:"deezer:global:song:1",mbRecordingId:null,title:"First Light",
-      artist:"Mint Fixture",album:"Browser Sessions",durationSec:null,existingFilePath:null,filePath:null,stage:"queued"};
-    let result={status:"waiting",retryAfterSeconds:null},resolveCalls=0,failResolve=false,lookupElapsed=0,job;
-    let now=Date.now();
-    const startedAt=now,day=24*60*60*1000;
-    mock.method(Date,"now",()=>now);
-    let identities=[];
-    const tx={execute:async()=>{},select:()=>({from:()=>({where:()=>({limit:async()=>[]})})}),
-      update:()=>({set:(patch)=>({where:async()=>identities.push(patch)})})};
-    const db={query:{tracks:{findFirst:async()=>track}},transaction:async(fn)=>fn(tx)};
+    process.env.YOUTUBE_SCRAPE_AUTHORIZED="true";
+    let track,mode,selected,searches=0,validations=0,active=true,scorerError;
+    const db={
+      query:{tracks:{findFirst:async()=>({...track})},users:{findFirst:async()=>({status:active?"active":"disabled"})}},
+      update:()=>({set:patch=>({where:async()=>{if(!("attempts" in patch))Object.assign(track,patch);}})}),
+      select:()=>({from:()=>({where:()=>({limit:async()=>[]})})})
+    };
     mock.module("@mint/core/db",{namedExports:{...database,getDb:()=>db}});
     mock.module(new URL("./src/queues.ts",import.meta.url),{namedExports:{queues:{},connection:{}}});
-    mock.module(new URL("./src/track-state.ts",import.meta.url),{namedExports:{stage:async()=>{},progress:async()=>{},updateTrack:async()=>{}}});
-    mock.module(new URL("./src/jobs/catalog-request.ts",import.meta.url),{namedExports:{resolveCatalogSongIdentity:async()=>{
-      resolveCalls++;
-      assert.equal(typeof job.data.catalogIdentityStartedAt,"number","persist the deadline before the first lookup");
-      assert.ok(job.data.catalogIdentityAttempts>=1,"persist the attempt count before looking up metadata");
-      if(failResolve) throw new Error("transient lookup failure");
-      now+=lookupElapsed;
-      return result;
+    mock.module(new URL("./src/config.ts",import.meta.url),{namedExports:{config:{remoteMode:"always"}}});
+    mock.module(new URL("./src/track-state.ts",import.meta.url),{namedExports:{
+      stage:async()=>{},progress:async()=>{},updateTrack:async(_id,patch)=>{
+        assert.ok(Object.keys(patch).length,"an ambiguous recording must not issue an empty database update");
+        Object.assign(track,patch);
+      }
+    }});
+    mock.module(new URL("./src/existing-track.ts",import.meta.url),{namedExports:{
+      assignSourceVideo:async(_id,id)=>{track.youtubeVideoId=id;return null;},
+      keepExisting:async()=>{},reusePendingTrack:async()=>null
+    }});
+    mock.module(new URL("./src/services/musicbrainz.ts",import.meta.url),{namedExports:{matchRecording:async()=>{
+      if(mode==="outage")throw new Error("Catalog offline");
+      if(mode!=="ambiguous")return null;
+      return {recordingId:"must-not-be-pinned",releaseGroupId:"another-edition",artistId:"artist",album:"Wrong album",
+        year:null,durationSec:null,ambiguous:true,officialDurationsSec:[]};
     }}});
-    mock.module(new URL("./src/services/youtube.ts",import.meta.url),{namedExports:{NeedsSourceError:class extends Error{},
-      findRequestedVideo:async()=>{throw new Error("audio lookup must not run");},
-      validateRequestedVideo:async()=>{throw new Error("pin validation must not run");}}});
+    mock.module(new URL("./src/services/matching-classifier.ts",import.meta.url),{namedExports:{
+      classifyRequestedVideo:async()=>({status:"fallback",reason:"disabled"})
+    }});
+    mock.method(globalThis,"fetch",async()=>{throw new Error("No live provider calls in this fixture");});
+    const youtube=await import("./src/services/youtube.ts");
+    mock.module(new URL("./src/services/youtube.ts",import.meta.url),{namedExports:{
+      NeedsSourceError:youtube.NeedsSourceError,
+      findRequestedVideo:async(user,evidence,options)=>youtube.findRequestedVideo(user,evidence,{...options,
+        scrapeSearch:async()=>{
+          searches++;
+          if(scorerError)throw scorerError;
+          const wrong={...selected,id:"wrong000001",title:track.artist+" - Wrong Song (Official Audio)",viewCount:90000000};
+          const video={...selected,id:"video000001",title:track.artist+" - "+track.title+" (Official Music Video)",viewCount:90000000};
+          const lyric={...selected,id:"lyric000001",title:track.artist+" - "+track.title+" (Lyrics)",channel:"Fixture Lyrics"};
+          return [wrong,video,selected,...(mode==="consensus"?[lyric]:[])];
+        },
+        scrapeVideo:async()=>selected
+      }),
+      validateRequestedVideo:async(user,evidence,id)=>{
+        validations++;
+        assert.equal(evidence.durationSec,selected.durationSec,"persist selected source length before validating or handing off");
+        return youtube.validateRequestedVideo(user,evidence,id,{scrapeVideo:async()=>selected});
+      }
+    }});
     const {processAcquire}=await import("./src/jobs/acquire.ts");
-    let delayedUntil=0,delayedWriteMs=0;
-    const makeJob=(data={trackId:track.id,requestedBy:"member",step:"cobalt",catalogIdentityWaits:20})=>({data,updates:0,
-      async updateData(data){this.data=data;if(++this.updates===2)now+=delayedWriteMs;},
-      async moveToDelayed(time){delayedUntil=time;}});
-    job=makeJob();
-    await assert.rejects(processAcquire(job),{name:"DelayedError"});
-    assert.equal(job.data.catalogIdentityStartedAt,startedAt);
-    assert.equal(job.data.catalogIdentityAttempts,1);
-    assert.equal(delayedUntil,now+30000);
-    now=startedAt+12*60*60*1000;
-    const expectedBackoff=[60000,120000,240000,480000,960000,1800000];
-    for(let i=0;i<25;i++){
-      job=makeJob(JSON.parse(JSON.stringify(job.data)));
-      await assert.rejects(processAcquire(job),{name:"DelayedError"});
-      assert.equal(job.data.catalogIdentityStartedAt,startedAt,"retries and worker restarts must not reset the clock");
-      assert.equal(job.data.catalogIdentityAttempts,i+2,"the retry count must survive worker restarts");
-      assert.equal(delayedUntil,now+expectedBackoff[Math.min(i,expectedBackoff.length-1)],
-        "double the delay up to a stable 30-minute cap");
-      now=delayedUntil;
+    const makeJob=()=>({data:{trackId:track.id,requestedBy:"member",forceCobalt:true,
+      catalogIdentityStartedAt:Date.now()-48*60*60*1000,catalogIdentityAttempts:99},
+      async updateData(data){this.data=data;},async moveToDelayed(){}});
+    for(const song of [{title:"HISS",artist:"Megan Thee Stallion",album:"Single",length:192},
+      {title:"Too Good",artist:"Drake",album:"Views",length:263}]){
+      for(mode of ["missing","ambiguous","outage","consensus"]){
+        track={id:"fixture",catalogSongKey:"deezer:global:song:1",mbRecordingId:null,...song,
+          durationSec:mode==="ambiguous"?song.length:null,youtubeVideoId:null,existingFilePath:null,filePath:null,stage:"queued"};
+        selected={id:"audio000001",title:mode==="consensus"?song.title:song.artist+" - "+song.title+" (Official Audio)",
+          channel:song.artist+(mode==="consensus"?" - Topic":""),
+          durationSec:song.length,viewCount:1000,rank:2};
+        const before=searches;
+        const job=makeJob();
+        await assert.rejects(processAcquire(job),{name:"DelayedError"});
+        assert.equal(searches,before+1);
+        assert.equal(track.mbRecordingId,null,"never bind an arbitrary catalog edition, even with a known duration");
+        assert.equal(track.album,song.album,"ambiguous metadata must not overwrite the selected album");
+        assert.equal(track.youtubeVideoId,selected.id,"wrong titles and high-view-count music videos must lose");
+        assert.equal(track.durationSec,song.length);
+        assert.equal(job.data.step,"cobalt");
+        const resumed={...job,data:JSON.parse(JSON.stringify(job.data))};
+        assert.deepEqual(await processAcquire(resumed),{source:"remote"},"the selected pin survives job restart and reaches delivery");
+        assert.equal(searches,before+1,"do not re-enter catalog identity lookup or search after selecting audio");
+      }
     }
-    result={status:"waiting",retryAfterSeconds:3600};
-    await assert.rejects(processAcquire(job),{name:"DelayedError"});
-    assert.equal(delayedUntil,now+3600000,"a longer Retry-After must exceed the backoff cap");
-    result={status:"waiting",retryAfterSeconds:null};
-    await assert.rejects(processAcquire(job),{name:"DelayedError"});
-    assert.equal(delayedUntil,now+1800000,"missing Retry-After must not reset the backoff");
-    result={status:"waiting",retryAfterSeconds:45};
-    await assert.rejects(processAcquire(job),{name:"DelayedError"});
-    assert.equal(delayedUntil,now+1800000,"a shorter Retry-After must not shorten the backoff");
-    const pending=JSON.parse(JSON.stringify(job.data));
-    result={status:"ambiguous"};
-    await assert.rejects(processAcquire(job),/recording choice/);
-    assert.deepEqual(identities,[]);
-    result={status:"resolved",recordingId:"00000000-0000-4000-8000-000000000001",durationSec:181};
-    await assert.rejects(processAcquire(job),{name:"DelayedError"});
-    assert.equal(identities[0].mbRecordingId,result.recordingId);
-    assert.equal(identities[0].durationSec,181);
-    assert.equal(job.data.step,"match","resume the normal pinned-recording pipeline from its first step");
-    assert.equal(job.data.catalogIdentityStartedAt,undefined);
-    assert.equal(job.data.catalogIdentityAttempts,undefined);
-
-    job=makeJob(pending);
-    now=startedAt+day-1000;
-    result={status:"waiting",retryAfterSeconds:3600};
-    delayedWriteMs=500;
-    await assert.rejects(processAcquire(job),{name:"DelayedError"});
-    assert.equal(delayedUntil,startedAt+day,"Retry-After and queue-write latency must never extend the deadline");
-    delayedWriteMs=0;
-    const callsBeforeExpiry=resolveCalls;
-    const attemptsBeforeExpiry=job.data.catalogIdentityAttempts;
-    now=startedAt+day;
-    await assert.rejects(processAcquire(job),/within 24 hours/);
-    assert.equal(resolveCalls,callsBeforeExpiry,"deadline expiry must not re-query before Retry-After");
-    assert.equal(job.data.catalogIdentityAttempts,attemptsBeforeExpiry);
-    now+=3600000;
-    job=makeJob(JSON.parse(JSON.stringify(job.data)));
-    await assert.rejects(processAcquire(job),/within 24 hours/);
-    assert.equal(resolveCalls,callsBeforeExpiry,"an expired job stays expired after a restart");
-    assert.equal(identities.length,1,"waiting or expired jobs must never bind a guessed recording");
-
-    job=makeJob();
-    result={status:"waiting",retryAfterSeconds:null};
-    failResolve=true;
-    const failedAt=now;
-    await assert.rejects(processAcquire(job),/transient lookup failure/);
-    assert.equal(job.data.catalogIdentityStartedAt,failedAt);
-    assert.equal(job.data.catalogIdentityAttempts,1);
-    now+=3600000;
-    job=makeJob(JSON.parse(JSON.stringify(job.data)));
-    failResolve=false;
-    await assert.rejects(processAcquire(job),{name:"DelayedError"});
-    assert.equal(job.data.catalogIdentityStartedAt,failedAt,"ordinary failures must not restart the wait horizon");
-    assert.equal(job.data.catalogIdentityAttempts,2,"failed lookups must not reset the attempt count");
-    assert.equal(delayedUntil,now+60000);
-    job=makeJob({...pending,catalogIdentityStartedAt:now-day+500});
-    lookupElapsed=1000;
-    result={status:"resolved",recordingId:"00000000-0000-4000-8000-000000000001",durationSec:181};
-    await assert.rejects(processAcquire(job),/within 24 hours/);
-    assert.equal(identities.length,1,"a lookup finishing after the deadline must not resume acquisition");
+    assert.equal(validations,8);
+    track.youtubeVideoId=null;
+    active=false;
+    const before=searches;
+    await assert.rejects(processAcquire(makeJob()),/approved access/);
+    assert.equal(searches,before,"revoked members cannot reach the scraper");
+    active=true;
+    mode="missing";
+    scorerError=new Error("Provider temporarily unavailable");
+    await assert.rejects(processAcquire(makeJob()),/Provider temporarily unavailable/);
+    assert.equal(track.youtubeVideoId,null,"transient failures must retry without fabricating a selected source");
+    scorerError=undefined;
+    selected={...selected,title:track.artist+" - "+track.title+" (Official Music Video)"};
+    await assert.rejects(processAcquire(makeJob()),/music videos are not allowed/);
+    assert.equal(track.youtubeVideoId,null,"unsafe sources never reach delivery");
   `], { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: "pipe" });
 });
 
@@ -239,6 +170,28 @@ test("a collaboration credited 'with' a guest accepts that guest's remix label o
     assert.equal(selectRequestedVideo(wanted, [{ ...guestRemix, title }]), null, title);
   }
   assert.equal(selectRequestedVideo({ ...wanted, artist: "Mint Fixture" }, [guestRemix]), null, "an uncredited remixer is another version");
+});
+
+test("sparse catalog credits accept corroborated featured uploads without guessing a different guest or edition", () => {
+  const wanted = { ...requested, durationSec: null };
+  const collaboration = { ...lyric, title: "Mint Fixture (feat. Amber Example) - First Light (Lyric Video)", viewCount: 24_000 };
+  const second = { ...collaboration, id: "guest000002", channelTitle: "Second Fixture Lyrics", durationIso: "PT3M2S", viewCount: 4_000 };
+  const third = { ...collaboration, id: "guest000003", channelTitle: "Third Fixture Lyrics", durationIso: "PT3M0S", viewCount: 1_000 };
+  assert.equal(selectRequestedVideo(wanted, [collaboration]), null);
+  assert.equal(selectRequestedVideo(wanted, [collaboration, second]), null, "two low-reach uploads are still insufficient");
+  assert.equal(selectRequestedVideo(wanted, [collaboration, second, { ...third, channelTitle: second.channelTitle }]), null);
+  assert.equal(selectRequestedVideo(wanted, [collaboration, second, third]), collaboration.id);
+  assert.equal(selectRequestedVideo(requested, [collaboration]), collaboration.id, "an exact catalog length also corroborates omitted credits");
+  assert.equal(selectRequestedVideo({ ...requested, title: "First Light (feat. Amber Example)" }, [collaboration]), collaboration.id);
+  assert.equal(selectRequestedVideo({ ...requested, artist: "Mint Fixture / Different Guest" }, [collaboration]), null);
+  assert.equal(selectRequestedVideo({ ...requested, title: "First Light (feat. Different Guest)" }, [collaboration]), null);
+  assert.equal(selectRequestedVideo(wanted, [collaboration, second,
+    { ...third, title: "Mint Fixture (feat. Different Guest) - First Light (Lyrics)" }]), null, "conflicting guest credits cannot form a consensus");
+  for (const change of [{ title: "Amber Example (feat. Mint Fixture) - First Light (Lyrics)" },
+    { title: `${collaboration.title} [Clean]` }, { title: `${collaboration.title} (Live)` },
+    { title: `${collaboration.title} (Official Music Video)` }, { durationIso: "PT3M5S" }]) {
+    assert.equal(selectRequestedVideo(requested, [{ ...collaboration, ...change }]), null, JSON.stringify(change));
+  }
 });
 
 test("181/176 studio audio is allowed but 242-second or same-duration music videos never are", () => {

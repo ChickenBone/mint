@@ -10,7 +10,7 @@ import { usePlayer } from "../../playback/PlayerProvider";
 import { usePlaybackAction } from "../../hooks/usePlaybackAction";
 import { colors } from "../../theme/tokens";
 import { screenStyles } from "./screen-styles";
-import { detailPageSize } from "./detail-model";
+import { detailPageSize, interleaveByOrder } from "./detail-model";
 import { useLikesRevision } from "../../hooks/useSongLike";
 
 type DetailResource = { data: { page: CatalogPage } | null; loading: boolean; error: string | null; reload(): void };
@@ -20,13 +20,16 @@ type Props = {
   emptyTitle?: string; emptyMessage?: string; start: number; onStart(start: number): void; children?: ReactNode;
   /** Rows continuing the song list on its last page, such as catalog songs not imported yet; suppresses the empty notice when `hideEmpty`. */
   afterTracks?: ReactNode; hideEmpty?: boolean;
+  /** Catalog rows placed among a fully loaded song list by `order`, so an album reads as one list in track order. */
+  interleave?: { order: readonly string[]; rows: readonly { id: string; node: ReactNode }[] };
   removeSong?: (item: PlayerItem) => (() => Promise<void>) | undefined; afterSong?: (item: PlayerItem) => ReactNode;
 };
 
 /** Presentation and bounded paging only; feature owners select APIs and authorize playlist controls. */
 export function CollectionDetail({ detail, selection, title, artwork, round, liked, artistLink, annotation = "",
   description, actions, beforeTracks, emptyTitle = "No songs yet",
-  emptyMessage = "There are no playable songs in this selection.", start, onStart, children, removeSong, afterSong, afterTracks, hideEmpty }: Props) {
+  emptyMessage = "There are no playable songs in this selection.", start, onStart, children, removeSong, afterSong, afterTracks, hideEmpty,
+  interleave }: Props) {
   const api = useApi();
   const likesRevision = useLikesRevision(api);
   const previousLikesRevision = useRef(likesRevision);
@@ -60,11 +63,13 @@ export function CollectionDetail({ detail, selection, title, artwork, round, lik
         </View>
         {beforeTracks}
         {!data.page.items.length && !hideEmpty ? <Notice title={emptyTitle} message={emptyMessage} /> : null}
-        {data.page.items.map((item) => <View key={item.occurrenceId ?? item.id}>
-          <TrackRow item={item} onPress={() => runPlayback(() => player.playCollection(selection, { id: item.id, occurrenceId: item.occurrenceId }))}
-            trailing={<SongOptions item={item} remove={removeSong?.(item)} />} />
-          {afterSong?.(item)}
-        </View>)}
+        {interleaveByOrder(data.page.items, interleave?.rows ?? [], interleave?.order ?? []).map((row) => row.kind === "catalog"
+          ? <View key={`catalog:${row.item.id}`}>{row.item.node}</View>
+          : <View key={row.item.occurrenceId ?? row.item.id}>
+            <TrackRow item={row.item} onPress={() => runPlayback(() => player.playCollection(selection, { id: row.item.id, occurrenceId: row.item.occurrenceId }))}
+              trailing={<SongOptions item={row.item} remove={removeSong?.(row.item)} />} />
+            {afterSong?.(row.item)}
+          </View>)}
         {start + data.page.items.length >= data.page.total ? afterTracks : null}
         {data.page.total > detailPageSize ? <View style={[screenStyles.shortcuts, { marginTop: 24 }]}>
           <Button label="Previous songs" quiet disabled={!start} onPress={() => onStart(Math.max(0, start - detailPageSize))} />

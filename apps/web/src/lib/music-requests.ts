@@ -7,7 +7,7 @@ import { PLAYABLE, UUID as MBID } from "@mint/core/playback";
 import type { Stage } from "@mint/core/stages";
 import { audioSourceRejection, sameRecordingVersion, sourceSelectionMessage } from "@mint/core/matching";
 import { youtubeScrapingAuthorized } from "@mint/core/youtube-scrape";
-import { lookupCatalogEntity, searchCatalog, type CatalogEntity, type CatalogItem, type CatalogRequestOptions, type CatalogSearch } from "@mint/core/catalog-client";
+import { hydrateCatalogAlbums, lookupCatalogEntity, searchCatalog, type CatalogAlbumTracklist, type CatalogEntity, type CatalogItem, type CatalogRequestOptions, type CatalogSearch } from "@mint/core/catalog-client";
 import { albumPlayerId, artistPlayerId } from "./player-protocol";
 import type { CatalogVideo } from "./request-match";
 
@@ -55,8 +55,16 @@ export function readRequestCatalogSong(userId: string, token: string) {
   if (!raw || raw.userId !== userId) throw new MusicError("This search result expired. Search for the song again.", 400);
   return catalogSongRecording.parse(raw.song);
 }
-/** `albums` are catalog albums without an explicitly identified playable library copy. */
-export interface CatalogCollectionResponse { items: RecordingSearchItem[]; albums: CatalogCollectionAlbum[]; catalog: CatalogCoverage }
+/** `albums` are catalog albums without an explicitly identified playable library copy; `songs` are catalog songs
+ * without a MusicBrainz recording, requested by catalog key like search results. Album pages also report how complete
+ * the catalog listing is and `order`, the item and song IDs in source track order. */
+export interface CatalogCollectionResponse {
+  items: RecordingSearchItem[]; songs: CatalogSearchSong[]; albums: CatalogCollectionAlbum[]; catalog: CatalogCoverage;
+  completeness?: CatalogAlbumCompleteness | null; order?: string[];
+}
+export interface CatalogAlbumCompleteness {
+  status: "complete" | "hydrating" | "partial" | "empty"; expected: number | null; observed: number;
+}
 interface RecordingSearchOptions { signal?: AbortSignal; catalog?: CatalogRequestOptions }
 const normalize = (value: string) => value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const sameRecordingMetadata = (track: { title: string; artist: string; durationSec: number | null }, item: Pick<RequestRecording, "title" | "artist" | "durationSec">) =>
@@ -213,11 +221,18 @@ export interface RecordingVersionCandidate {
   artistKeys: string[];
   albums: CatalogAlbumCandidate[];
 }
-interface CatalogAlbumCandidate { key: string; title: string; artist: string; verifiedReleaseGroupId?: string }
+interface CatalogAlbumCandidate { key: string; source: string; title: string; artist: string; verifiedReleaseGroupId?: string }
+// Listener-facing albums and tracklists come from streaming services, which list what can actually be played, in
+// order, in one request. MusicBrainz stays background enrichment: it lists bootlegs and mixtapes and its tracklists
+// take several rate-limited lookups, so its albums are shown only when no streaming listing exists.
+const STREAMING_SOURCES = ["deezer", "ytmusic"];
+const streamingRank = (source: string) => { const rank = STREAMING_SOURCES.indexOf(source); return rank < 0 ? Infinity : rank; };
+const isStreaming = (source: string) => STREAMING_SOURCES.includes(source);
 function catalogAlbum(entity: CatalogEntity): CatalogAlbumCandidate {
   const verifiedReleaseGroupId = entity.source === "musicbrainz" && entity.kind === "album" && MBID.test(entity.providerId)
     ? entity.providerId.toLowerCase() : undefined;
-  return { key: entity.key, title: entity.title, artist: entity.artist, ...(verifiedReleaseGroupId ? { verifiedReleaseGroupId } : {}) };
+  return { key: entity.key, source: entity.source, title: entity.title, artist: entity.artist,
+    ...(verifiedReleaseGroupId ? { verifiedReleaseGroupId } : {}) };
 }
 const CREDIT = /\s*[([](?:feat\.?|ft\.?|featuring|with)\s[^)\]]*[)\]]/giu;
 const baseTitle = (title: string) => normalize(title.replace(CREDIT, ""));
@@ -303,6 +318,8 @@ interface CatalogGroupOptions extends RecordingSearchOptions {
   keep?: (candidate: RecordingVersionCandidate) => boolean;
   /** Collects the artist's own full albums (not singles) linked to kept songs, keyed by catalog album key. */
   albums?: Map<string, CatalogAlbumCandidate>;
+  /** How long an album page waits for P0 hydration before answering with what is known. */
+  hydrateWaitMs?: number;
 }
 
 async function catalogRecordingSearch(query: string, options: CatalogGroupOptions = {}): Promise<{ found: CatalogSearch; groups: RequestRecording[][] | null }> {
@@ -379,11 +396,16 @@ async function catalogSearchSongs(userId: string, found: CatalogSearch, requesta
     songs.push(item);
     if (songs.length === 20) break;
   }
+  return catalogSongItems(userId, songs);
+}
+
+/** Requestable rows for catalog songs without a MusicBrainz recording; the worker scores audio by metadata. */
+async function catalogSongItems(userId: string, songs: CatalogEntity[]): Promise<CatalogSearchSong[]> {
   const existing = songs.length ? await getDb().select({
     id: schema.tracks.id, key: schema.tracks.catalogSongKey, recordingId: schema.tracks.mbRecordingId,
     stage: schema.tracks.stage, error: schema.tracks.error, detail: schema.tracks.detail,
     playable: sql<boolean>`(${PLAYABLE}) is true`,
-  }).from(schema.tracks).where(inArray(schema.tracks.catalogSongKey, songs.map((song) => song.key))).limit(20) : [];
+  }).from(schema.tracks).where(inArray(schema.tracks.catalogSongKey, songs.map((song) => song.key))).limit(songs.length * 2) : [];
   return songs.map((item) => {
     const song = { key: item.key, title: item.title, artist: item.artist, album: item.album, durationSec: null };
     const track = existing.find((track) => track.key === item.key);
@@ -468,38 +490,98 @@ function decodeCollection(id: string): { artist: string; album: string | null } 
   throw new MusicError("Choose a valid artist or album.", 400);
 }
 
+/** The artist and title encoded in an album page ID. */
+export function albumIdentity(id: string) {
+  const { artist, album } = decodeCollection(id);
+  if (!album) throw new MusicError("Choose a valid album.", 400);
+  return { artist, album };
+}
+
 /** Edition labels are part of an album title, not presentation noise. */
 const albumTitleKey = (title: string) => normalize(title);
+
+/** Album source order: positions keyed by catalog song key or MusicBrainz recording ID, then by base title. */
+interface AlbumOrder { ranks: Map<string, number>; titleRanks: Map<string, number> }
 
 /** Songs linked to the matching catalog album(s) through graph edges, which text search over song titles cannot find. */
 async function catalogAlbumSongs(artist: string, album: string, byArtist: (value: string) => boolean, options: CatalogGroupOptions,
   localReleaseGroupId?: string | null):
-  Promise<{ found: CatalogSearch; items: CatalogItem[]; albumKeys: string[]; ambiguous: boolean }> {
+  Promise<{ found: CatalogSearch; items: CatalogItem[]; unresolved: CatalogEntity[]; albumKeys: string[]; ambiguous: boolean;
+    order: AlbumOrder; completeness: CatalogAlbumCompleteness | null }> {
   const catalog = { ...options.catalog, signal: options.signal };
   const found = await searchCatalog(`${album} ${artist}`, { ...catalog, kind: "album", limit: 10, timeoutMs: catalog.timeoutMs ?? 5_000 });
-  if (found.status !== "ok" && found.status !== "lexical-only") return { found, items: [], albumKeys: [], ambiguous: false };
-  if (localReleaseGroupId === null) return { found, items: [], albumKeys: [], ambiguous: true };
+  const none = { items: [], unresolved: [], albumKeys: [], order: { ranks: new Map(), titleRanks: new Map() }, completeness: null };
+  if (found.status !== "ok" && found.status !== "lexical-only") return { found, ...none, ambiguous: false };
   const albumKey = albumTitleKey(album);
-  const matches = found.items.filter((item) => item.kind === "album" && albumTitleKey(item.title) === albumKey &&
-    item.artist && byArtist(item.artist) &&
-    (localReleaseGroupId === undefined || catalogAlbum(item).verifiedReleaseGroupId === localReleaseGroupId));
-  const identities = new Set(matches.map((item) => {
-    const entry = catalogAlbum(item);
-    return entry.verifiedReleaseGroupId ? `mb:${entry.verifiedReleaseGroupId}` : `catalog:${entry.key}`;
-  }));
-  if (identities.size > 1) return { found, items: [], albumKeys: [], ambiguous: true };
-  const albums = matches.slice(0, 4);
+  const named = found.items.filter((item) => item.kind === "album" && albumTitleKey(item.title) === albumKey &&
+    item.artist && byArtist(item.artist));
+  const streaming = named.filter((item) => isStreaming(item.source))
+    .sort((a, b) => streamingRank(a.source) - streamingRank(b.source));
+  let albums: CatalogItem[];
+  if (streaming.length) albums = streaming.slice(0, 4);
+  else {
+    if (localReleaseGroupId === null) return { found, ...none, ambiguous: true };
+    // Only distinct MusicBrainz release groups prove a name collision; other same-name albums are listings of it.
+    const releaseGroups = new Set(named.flatMap((item) => catalogAlbum(item).verifiedReleaseGroupId ?? []));
+    if (localReleaseGroupId === undefined && releaseGroups.size > 1) return { found, ...none, ambiguous: true };
+    const providerListings = localReleaseGroupId === undefined || [...releaseGroups].every((id) => id === localReleaseGroupId);
+    const matches = named.filter((item) => {
+      const releaseGroup = catalogAlbum(item).verifiedReleaseGroupId;
+      return releaseGroup ? localReleaseGroupId === undefined || releaseGroup === localReleaseGroupId : providerListings;
+    });
+    albums = matches.slice(0, 4);
+  }
   const albumKeys = albums.map((item) => item.key);
-  const linked = await Promise.all(albums.map((item) => lookupCatalogEntity(item.key, catalog).catch(() => null)));
-  const songKeys = [...new Set(linked.flatMap((detail) => detail?.status === "ok" ? detail.songKeys : []))].slice(0, 60);
+  // Hydration schedules each album's source lookup at P0 and returns its listing in source order.
+  const hydrated = albumKeys.length ? await hydrateCatalogAlbums(albumKeys, { ...catalog, waitMs: options.hydrateWaitMs ?? 2_000 })
+    .catch(() => null) : null;
+  const listings = hydrated?.status === "ok" ? hydrated.albums : [];
+  let songKeys: string[];
+  if (listings.length) {
+    // Release-group listings span every edition, so take one copy per title from each source, in listing order,
+    // rather than every edition's recording.
+    const picked = new Set<string>();
+    songKeys = [];
+    for (const listing of [...listings].sort((a, b) => Number(b.status === "complete") - Number(a.status === "complete")))
+      for (const track of listing.tracks) {
+        const slot = JSON.stringify([baseTitle(track.title), track.source]);
+        if (picked.has(slot) || songKeys.includes(track.key)) continue;
+        picked.add(slot);
+        songKeys.push(track.key);
+      }
+    songKeys = songKeys.slice(0, 60);
+  } else {
+    const linked = await Promise.all(albums.map((item) => lookupCatalogEntity(item.key, catalog).catch(() => null)));
+    songKeys = [...new Set(linked.flatMap((detail) => detail?.status === "ok" ? detail.songKeys : []))].slice(0, 60);
+  }
+  // Tracks with a source position are ranked by album order, then disc and position; titles let other editions'
+  // copies of the same song share that rank.
+  const ranks = new Map<string, number>();
+  const titleRanks = new Map<string, number>();
+  let rank = 0;
+  // The fullest listing sets the order; other listings only append tracks it lacks.
+  const ranked = [...listings].sort((a, b) => Number(b.status === "complete") - Number(a.status === "complete") ||
+    b.tracks.length - a.tracks.length);
+  for (const listing of ranked) for (const track of listing.tracks) {
+    if (track.position === null || ranks.has(track.key)) continue;
+    const title = baseTitle(track.title);
+    const shared = title ? titleRanks.get(title) : undefined;
+    if (shared !== undefined) { ranks.set(track.key, shared); continue; }
+    ranks.set(track.key, rank);
+    if (title) titleRanks.set(title, rank);
+    rank++;
+  }
+  const completeness = albumCompleteness(listings);
   const songs = await mapLimited(songKeys, 6, async (key) => {
     const detail = await lookupCatalogEntity(key, catalog).catch(() => null);
     return detail?.status === "ok" && detail.entity.kind === "song" && detail.entity.key === key ? detail : null;
   });
+  const details = songs.filter((song) => song !== null).slice(0, 60);
   // Graph-only songs need a shared album edge, not just a similarly named identified recording.
-  const items = await mapLimited(songs.filter((song) => song !== null).slice(0, 40), 4, async (detail): Promise<CatalogItem | null> => {
+  const items = await mapLimited(details, 4, async (detail): Promise<CatalogItem | null> => {
     const song = detail.entity;
     if (song.musicBrainzRecordingId) return { ...song, album: song.album ?? album, matched: true };
+    if (streaming.length) return null;
     const title = normalize(song.title);
     if (!title || !song.artist || !detail.albumKeys.length) return null;
     const match = await searchCatalog(`${song.title} ${song.artist || artist}`, { ...catalog, kind: "song", limit: 8, timeoutMs: catalog.timeoutMs ?? 5_000 })
@@ -523,7 +605,31 @@ async function catalogAlbumSongs(artist: string, album: string, byArtist: (value
     return hit ? { ...hit, album: hit.album ?? album, matched: true } : null;
   });
   options.signal?.throwIfAborted();
-  return { found, items: items.filter((item) => item !== null), albumKeys, ambiguous: false };
+  // A recording resolved from a listed song takes that song's position.
+  items.forEach((item, index) => {
+    const position = ranks.get(details[index]!.entity.key);
+    if (item?.musicBrainzRecordingId && position !== undefined && !ranks.has(item.musicBrainzRecordingId)) {
+      ranks.set(item.musicBrainzRecordingId, position);
+    }
+  });
+  // Songs without a recording identity stay requestable by catalog key, as in search.
+  const unresolved = details.flatMap((detail, index) => items[index] || detail.entity.musicBrainzRecordingId ||
+    !detail.entity.title.trim() || !detail.entity.artist.trim() ? [] : [{ ...detail.entity, album: detail.entity.album ?? album }]);
+  return { found, items: items.filter((item) => item !== null), unresolved, albumKeys, ambiguous: false,
+    order: { ranks, titleRanks }, completeness };
+}
+
+/** One answer for the album's listings: complete if any source listing is, else hydrating if any is. */
+function albumCompleteness(listings: CatalogAlbumTracklist[]): CatalogAlbumCompleteness | null {
+  if (!listings.length) return null;
+  // One complete source listing is the whole album; other editions still hydrating must not keep the page waiting.
+  const size = (listing: CatalogAlbumTracklist) => listing.expected ?? listing.observed;
+  const complete = listings.filter((listing) => listing.status === "complete").sort((a, b) => size(b) - size(a))[0];
+  if (complete) return { status: "complete", expected: complete.expected, observed: complete.observed };
+  const hydrating = listings.some((listing) => listing.status === "hydrating");
+  const best = [...listings].sort((a, b) => Number(b.expected !== null) - Number(a.expected !== null) || size(b) - size(a))[0]!;
+  return { status: hydrating ? "hydrating" : best.status === "partial" ? "partial" : "empty",
+    expected: best.expected, observed: best.observed };
 }
 
 async function mapLimited<T, R>(values: T[], limit: number, map: (value: T) => Promise<R>): Promise<R[]> {
@@ -547,44 +653,63 @@ export async function catalogCollectionRecordings(userId: string, id: string, op
   const limits = { searchLimit: 50, songLimit: 50, groupLimit: 50 };
   const linkedAlbums = new Map<string, CatalogAlbumCandidate>();
   const db = getDb();
-  const owned = await db.select({ album: schema.tracks.album, releaseGroupId: schema.tracks.mbReleaseGroupId }).from(schema.tracks)
+  const owned = await db.select({ id: schema.tracks.id, album: schema.tracks.album, releaseGroupId: schema.tracks.mbReleaseGroupId,
+    title: schema.tracks.title })
+    .from(schema.tracks)
     .where(and(PLAYABLE, eq(schema.tracks.artist, artist), album ? eq(sql`coalesce(${schema.tracks.album}, '')`, album) : undefined)).limit(1000);
+  // undefined: no owned copy names a release group, so the album is identified by name like an unowned one.
+  // null: owned copies name conflicting release groups, so no single catalog album can be chosen.
   let localReleaseGroupId: string | null | undefined;
   if (album && owned.length) {
     const { rows } = await db.execute<{ id: string }>(sql`
       select distinct lower(${schema.tracks.mbReleaseGroupId}) as id from ${schema.tracks}
       where ${schema.tracks.artist} = ${artist} and coalesce(${schema.tracks.album}, '') = ${album}
         and ${PLAYABLE} and ${schema.tracks.mbReleaseGroupId} is not null order by id limit 2`);
-    localReleaseGroupId = rows.length === 1 && MBID.test(rows[0]!.id) ? rows[0]!.id : null;
+    localReleaseGroupId = !rows.length ? undefined : rows.length === 1 && MBID.test(rows[0]!.id) ? rows[0]!.id : null;
   }
   options.signal?.throwIfAborted();
   let found: CatalogSearch;
   let groups: RequestRecording[][] | null = null;
   let albumKeys = new Set<string>(), ambiguousAlbum = false;
+  let unresolved: CatalogEntity[] = [];
+  let albumOrder: AlbumOrder | null = null, completeness: CatalogAlbumCompleteness | null = null;
   if (album) {
     const linked = await catalogAlbumSongs(artist, album, byArtist, options, localReleaseGroupId);
     found = linked.found;
     albumKeys = new Set(linked.albumKeys);
     ambiguousAlbum = linked.ambiguous;
+    unresolved = linked.unresolved;
+    albumOrder = linked.order;
+    completeness = linked.completeness;
     if (linked.items.length) groups = await catalogGroups(linked.items, { ...options, ...limits });
   } else found = { status: "not_configured" };
+  const acceptArtist = (value: string) => album ? byArtist(value) : contains(normalize(value), artistKey);
   const [searched, searchedAlbums] = await Promise.all([
     groups?.length || (album && (ambiguousAlbum || !albumKeys.size)) ? null : catalogRecordingSearch(artist, {
       ...options, ...limits, albums: album ? undefined : linkedAlbums,
-      accept: (item) => album ? byArtist(item.artist) : contains(normalize(item.artist), artistKey),
+      accept: (item) => acceptArtist(item.artist),
       keep: album ? (candidate) => candidate.albums.some((entry) => albumKeys.has(entry.key)) : undefined,
     }),
     album ? [] : catalogArtistAlbums(artist, byArtist, options),
   ]);
-  if (searched) { found = searched.found; groups = searched.groups; }
+  if (searched) {
+    found = searched.found; groups = searched.groups;
+    if (!album && (found.status === "ok" || found.status === "lexical-only")) unresolved = found.items.filter((item) =>
+      item.kind === "song" && !item.musicBrainzRecordingId && item.title.trim() && item.artist && acceptArtist(item.artist));
+  }
   const catalog = catalogCoverage(found);
   const ownedAlbums = new Set(owned.flatMap((track) => track.releaseGroupId && MBID.test(track.releaseGroupId)
     ? [track.releaseGroupId.toLowerCase()] : []));
   const ownedTitles = new Set(owned.flatMap((track) => track.album ? [albumTitleKey(track.album)] : []));
   const candidates: CatalogAlbumCandidate[] = [];
   const seenAlbums = new Set<string>();
-  for (const entry of [...linkedAlbums.values(), ...searchedAlbums]) {
-    const key = entry.verifiedReleaseGroupId ? `mb:${entry.verifiedReleaseGroupId}` : `catalog:${entry.key}`;
+  const albumSources = [...linkedAlbums.values(), ...searchedAlbums];
+  const streamingAlbums = albumSources.some((entry) => isStreaming(entry.source));
+  for (const entry of albumSources.sort((a, b) => streamingRank(a.source) - streamingRank(b.source))) {
+    if (streamingAlbums && !isStreaming(entry.source)) continue;
+    // Streaming services list clean/explicit copies separately; one card per title.
+    const key = entry.verifiedReleaseGroupId ? `mb:${entry.verifiedReleaseGroupId}`
+      : isStreaming(entry.source) ? `title:${albumTitleKey(entry.title)}` : `catalog:${entry.key}`;
     if (!albumTitleKey(entry.title) || seenAlbums.has(key) ||
       (entry.verifiedReleaseGroupId && ownedAlbums.has(entry.verifiedReleaseGroupId))) continue;
     seenAlbums.add(key);
@@ -601,23 +726,59 @@ export async function catalogCollectionRecordings(userId: string, id: string, op
     return !ownedTitles.has(key) && nameCounts.get(key) === 1;
   }).slice(0, 50).map((entry) => ({ id: albumPlayerId(artist, entry.title), title: entry.title, artist,
     ...(entry.verifiedReleaseGroupId ? { verifiedReleaseGroupId: entry.verifiedReleaseGroupId } : {}) }));
-  if (!groups?.length) return { items: [], albums, catalog };
-  const flat = await withRequestState(userId, groups.flat(), options);
+  const flat = groups?.length ? await withRequestState(userId, groups.flat(), options) : [];
   let offset = 0;
-  const preferred = groups.flatMap((group) => {
+  const preferred = (groups ?? []).flatMap((group) => {
     const available = flat.slice(offset, offset += group.length).filter((item) => !item.existing?.playable);
     return available.length ? [preferredVersion(available)] : [];
   });
   const started = (item: RecordingSearchItem) => item.existing && item.existing.stage !== "failed" ? 0 : 1;
-  const items = preferred.map((item, index) => ({ item, index }))
+  const order = <T extends RecordingSearchItem>(values: T[]) => values.map((item, index) => ({ item, index }))
     .sort((a, b) => started(a.item) - started(b.item) || a.index - b.index).map(({ item }) => item);
-  return { catalog, albums, items };
+  // A keyed song is hidden only when the library or an identified recording has the same title on the same album.
+  // Album pages supply that album; on artist pages an unknown album never proves two same-title songs are one song.
+  const songKey = (title: string, songAlbum: string | null | undefined) => {
+    const known = albumTitleKey(album || songAlbum || "");
+    return JSON.stringify([baseTitle(title), known]);
+  };
+  const represented = new Set([...owned, ...flat].flatMap((entry) => {
+    const known = album || entry.album;
+    return entry.title && known ? [songKey(entry.title, known)] : [];
+  }));
+  const listed = new Set<string>();
+  const keyed: CatalogEntity[] = [];
+  for (const song of unresolved) {
+    if (!baseTitle(song.title)) continue;
+    const key = songKey(song.title, song.album);
+    if (represented.has(key) || listed.has(key)) continue;
+    listed.add(key);
+    keyed.push(song);
+    if (keyed.length === 100) break;
+  }
+  const songs = (await catalogSongItems(userId, keyed)).filter((song) => !song.existing?.playable);
+  if (!album) return { catalog, albums, items: order(preferred), songs: order(songs) };
+  // An album page lists each song once: editions' recordings of an owned or already listed title are hidden.
+  const shown = new Set(owned.flatMap((track) => track.title ? [baseTitle(track.title)] : []));
+  const items = order(preferred).filter((item) => {
+    const title = baseTitle(item.title);
+    if (!title) return true;
+    if (shown.has(title)) return false;
+    shown.add(title);
+    return true;
+  });
+  // Album pages list owned tracks (by track ID) and catalog rows in the source's track order, so clients can show one
+  // album list; unlisted rows keep their relative order after them, owned tracks first.
+  const position = (id: string, title: string) => albumOrder?.ranks.get(id) ?? albumOrder?.titleRanks.get(baseTitle(title)) ?? Infinity;
+  const library = owned.slice(0, 100).map((track) => ({ id: track.id, title: track.title ?? "" }));
+  const rows = [...library, ...items, ...order(songs)].map((item, index) => ({ id: item.id, rank: position(item.id, item.title), index }));
+  return { catalog, albums, items, songs: order(songs), completeness,
+    order: rows.sort((a, b) => a.rank - b.rank || a.index - b.index).map((row) => row.id).slice(0, 200) };
 }
 
 /** The artist's albums known to the catalog, matched by credited artist. Never fails the page. */
 async function catalogArtistAlbums(artist: string, byArtist: (value: string) => boolean, options: CatalogGroupOptions) {
   try {
-    const found = await searchCatalog(artist, { ...options.catalog, signal: options.signal, kind: "album", limit: 30,
+    const found = await searchCatalog(artist, { ...options.catalog, signal: options.signal, kind: "album", limit: 50,
       timeoutMs: options.catalog?.timeoutMs ?? 5_000 });
     if (found.status !== "ok" && found.status !== "lexical-only") return [];
     return found.items.filter((item) => item.kind === "album" && item.title.trim() && item.artist && byArtist(item.artist))

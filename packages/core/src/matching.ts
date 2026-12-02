@@ -56,6 +56,7 @@ export interface RecordingIdentity {
   officialDurationsSec?: number[];
   /** Length agreed by independent uploads (or catalog-linked audio) when the catalog has none; see `withInferredDurations`. */
   inferredDurationsSec?: number[];
+  inferredDurationChannelCount?: number;
   /** YouTube video IDs the metadata catalog links to this recording (YouTube Music song rows). */
   catalogVideoIds?: string[];
 }
@@ -81,7 +82,8 @@ export function normalizeRecordingText(value: string) {
 }
 
 function credits(value: string) {
-  return value.split(/\s+(?:feat\.?|ft\.?|featuring|with|&|\/|x)\s+|,/i).map(normalizeRecordingText).filter(Boolean);
+  return value.replace(/[()[\]]/g, " ").replace(/\s+/g, " ").trim()
+    .split(/\s+(?:feat\.?|ft\.?|featuring|with|&|\/|x)\s+|,/i).map(normalizeRecordingText).filter(Boolean);
 }
 
 /**
@@ -242,7 +244,8 @@ function validSourceLength(video: AudioCandidate) {
 
 /** Hard vetoes that no amount of supporting evidence overrides. */
 function vetSource(wanted: RecordingIdentity, video: AudioCandidate, stripRemaster: boolean):
-  { rejection: SourceRejection; kind: AudioSourceKind; artistChannel: false } | { rejection: null; kind: AudioSourceKind; artistChannel: boolean } {
+  { rejection: SourceRejection; kind: AudioSourceKind; artistChannel: false } |
+  { rejection: null; kind: AudioSourceKind; artistChannel: boolean; unspecifiedGuestCredits: string | null } {
   const kind = sourceKind(video);
   const reject = (rejection: SourceRejection) => ({ rejection, kind, artistChannel: false as const });
   if (kind === "music-video") return reject("music-video");
@@ -262,17 +265,24 @@ function vetSource(wanted: RecordingIdentity, video: AudioCandidate, stripRemast
   const identity = recordingIdentityFromVideo(video);
   if (!identity || !wanted.artist.trim() || !wanted.title.trim()) return reject("identity");
   const expectedArtists = credits(wanted.artist), actualArtists = credits(identity.artist);
+  const expectedFeatured = /\b(?:feat\.?|ft\.?|featuring)\s+(.+?)(?:\)|\]|$)/i.exec(wanted.title)?.[1];
+  const expectedCredits = [...expectedArtists, ...credits(expectedFeatured ?? "")];
   const compact = (value: string) => value.replaceAll(" ", "");
   const fullCreditsMatch = artistCreditsMatch(wanted.artist, actualArtists.map((name) => ({ name })));
+  const specifiedGuests = expectedArtists.length > 1 || Boolean(expectedFeatured) || (fullCreditsMatch && actualArtists.length > 1);
   if (!expectedArtists.length || !actualArtists.length ||
     (!fullCreditsMatch && (compact(actualArtists[0]!) !== compact(expectedArtists[0]!) ||
-      !actualArtists.every((artist) => expectedArtists.some((expected) => compact(expected) === compact(artist))))) ||
+      (specifiedGuests && !actualArtists.every((artist) => expectedCredits.some((expected) => compact(expected) === compact(artist)))))) ||
     coreTitle(wanted.title) !== coreTitle(identity.title)) return reject("identity");
   const featured = /\b(?:feat\.?|ft\.?|featuring)\s+(.+?)(?:\)|\]|$)/i.exec(identity.title)?.[1];
-  if (featured) {
+  if (featured && specifiedGuests) {
     const expectedCredits = normalizeRecordingText(`${wanted.artist} ${wanted.title}`);
     if (!credits(featured).every((artist) => ` ${expectedCredits} `.includes(` ${artist} `))) return reject("identity");
   }
+  const cleanLabel = /[([]\s*clean(?:\s+(?:edit|version))?\s*[)\]]/i;
+  if (cleanLabel.test(wanted.title) !== cleanLabel.test(identity.title)) return reject("version");
+  const unspecifiedGuestCredits = specifiedGuests ? null :
+    [...new Set([...actualArtists.slice(1), ...credits(featured ?? "")])].sort().join("|");
   // Unlabelled VEVO uploads are almost always the music video; clips and sessions are never the recording.
   if ((kind === "unknown" && /vevo$/i.test(video.channel.trim())) ||
     NON_RECORDING_UPLOAD.test(normalizeRecordingText(uploadTitle))) return reject("unverified-source");
@@ -281,7 +291,7 @@ function vetSource(wanted: RecordingIdentity, video: AudioCandidate, stripRemast
     compact(channelArtist) === compact(fullCreditsMatch ? actualArtists[0]! : expectedArtists[0]!);
   // A Topic channel is generated for its artist; another artist's Topic upload is not this recording.
   if (kind === "topic-audio" && !artistChannel) return reject("unverified-source");
-  return { rejection: null, kind, artistChannel };
+  return { rejection: null, kind, artistChannel, unspecifiedGuestCredits };
 }
 
 function authoritativeDuration(wanted: RecordingIdentity) {
@@ -291,7 +301,9 @@ function authoritativeDuration(wanted: RecordingIdentity) {
 function evidencePoints(wanted: RecordingIdentity, video: AudioCandidate, kind: AudioSourceKind, artistChannel: boolean) {
   let points = KIND_POINTS[kind][artistChannel ? 0 : 1];
   if (wanted.catalogVideoIds?.includes(video.id)) points += 40;
-  if (supportingRecordingDuration(wanted, video) !== null) points += authoritativeDuration(wanted) ? 30 : 15;
+  if (supportingRecordingDuration(wanted, video) !== null) {
+    points += authoritativeDuration(wanted) ? 30 : (wanted.inferredDurationChannelCount ?? 0) >= 3 ? 20 : 15;
+  }
   return points;
 }
 
@@ -313,10 +325,13 @@ export function audioSourceScore(wanted: RecordingIdentity, video: AudioCandidat
  */
 export function withInferredDurations(wanted: RecordingIdentity, candidates: AudioCandidate[]): RecordingIdentity {
   if (authoritativeDuration(wanted)) return wanted;
-  const votes = [...new Map(candidates.map((candidate) => [candidate.id, candidate])).values()]
-    .filter((candidate) => validSourceLength(candidate) && !vetSource(wanted, candidate, true).rejection)
-    .map((candidate) => ({ length: candidate.durationSec!, channel: normalizeRecordingText(candidate.channel),
-      weight: wanted.catalogVideoIds?.includes(candidate.id) ? 2 : 1 }));
+  const votes = [...new Map(candidates.map((candidate) => [candidate.id, candidate])).values()].flatMap((candidate) => {
+    if (!validSourceLength(candidate)) return [];
+    const vetted = vetSource(wanted, candidate, true);
+    if (vetted.rejection) return [];
+    return [{ length: candidate.durationSec!, channel: normalizeRecordingText(candidate.channel),
+      weight: wanted.catalogVideoIds?.includes(candidate.id) ? 2 : 1, guestCredits: vetted.unspecifiedGuestCredits }];
+  });
   const cluster = (seed: number) => {
     const members = votes.filter((vote) => Math.abs(vote.length - seed) <= 2.5);
     const channels = new Map<string, number>();
@@ -325,11 +340,14 @@ export function withInferredDurations(wanted: RecordingIdentity, candidates: Aud
   };
   const clusters = votes.map((vote) => cluster(vote.length)).sort((a, b) => b.weight - a.weight || b.members.length - a.members.length);
   const best = clusters[0];
-  if (!best || best.weight < 2 || clusters.some((other) => other.weight >= best.weight && Math.abs(other.seed - best.seed) > 5)) {
-    return wanted.inferredDurationsSec?.length ? { ...wanted, inferredDurationsSec: [] } : wanted;
+  const guestCredits = new Set(best?.members.map((vote) => vote.guestCredits).filter(Boolean));
+  if (!best || best.weight < 2 || guestCredits.size > 1 ||
+    clusters.some((other) => other.weight >= best.weight && Math.abs(other.seed - best.seed) > 5)) {
+    return wanted.inferredDurationsSec?.length ? { ...wanted, inferredDurationsSec: [], inferredDurationChannelCount: 0 } : wanted;
   }
   const lengths = best.members.map((vote) => vote.length).sort((a, b) => a - b);
-  return { ...wanted, inferredDurationsSec: [lengths[Math.floor(lengths.length / 2)]!] };
+  return { ...wanted, inferredDurationsSec: [lengths[Math.floor(lengths.length / 2)]!],
+    inferredDurationChannelCount: new Set(best.members.map((vote) => vote.channel)).size };
 }
 
 /**
@@ -345,6 +363,10 @@ export function audioSourceRejection(wanted: RecordingIdentity, video: AudioCand
     (wanted.durationSec !== null && (!Number.isFinite(wanted.durationSec) || wanted.durationSec <= 0))) return "metadata";
   if (durations.length && supportingRecordingDuration(wanted, video) === null) return "duration";
   if (explicitPin === "member") return null;
+  // Sparse catalog credits may omit guests, but automatic expansion needs near-exact length corroboration.
+  if (vetted.unspecifiedGuestCredits && !durations.some((seconds) => Math.abs(video.durationSec! - seconds) <= 2.5)) {
+    return durations.length ? "duration" : "metadata";
+  }
   // Third-party lyric channels are only trusted when the upload has measurable reach or the catalog links it.
   if (kind === "lyric" && validatedViewCount(video.viewCount) === null && !wanted.catalogVideoIds?.includes(video.id)) return "metadata";
   // Topic and lyric uploads share titles across edits and versions; without a length only a catalog link identifies them.

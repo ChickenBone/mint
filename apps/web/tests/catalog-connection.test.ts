@@ -148,7 +148,8 @@ test("the collection search retains partial results while reporting an unconfigu
       let hook = 0;
       let resolveUpdate!: (state: { data?: { items: { id: string }[] }; error?: string }) => void;
       const updated = new Promise<{ data?: { items: { id: string }[] }; error?: string }>((resolve) => { resolveUpdate = resolve; });
-      const hooks = { ...React, useEffect(effect: () => void) { effect(); }, useState(initial: unknown) {
+      const hooks = { ...React, useEffect(effect: () => void) { effect(); }, useRef<T>(current: T) { return { current }; },
+        useState(initial: unknown) {
         return [initial, hook++ === 0 ? resolveUpdate : () => {}];
       } };
       const exports: { useCatalogCollection?: typeof import("../src/components/app/catalog-collection-songs").useCatalogCollection } = {};

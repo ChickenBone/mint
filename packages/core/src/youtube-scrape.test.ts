@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { audioSourceRejection, eligibleAudioSources } from "./matching";
 import { PublicCacheUnavailableError, PublicProviderBusyError, PublicReadCache, publicCacheKey } from "./public-cache";
 import { publicCacheFixture } from "./public-cache-fixture";
@@ -96,6 +98,32 @@ test("public metadata reads require authorization even with an injected fetcher 
     assert.equal(calls, 1, "disabling scraping blocks both upstream and cached reads");
   } finally {
     process.env.YOUTUBE_SCRAPE_AUTHORIZED = "true";
+  }
+});
+
+test("metadata transport accepts large provider headers but keeps a bounded header budget", async () => {
+  let headerBytes = 24 * 1024;
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html", "x-provider-metadata": "x".repeat(headerBytes) });
+    response.end(searchPage([renderer(audio)]));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}`;
+  const fetcher: typeof fetch = (_input, init) => fetch(url, init);
+  try {
+    assert.equal((await readYoutubeScrapeSearch("large headers", {
+      cache: publicCacheFixture().cache, fetcher,
+    }))[0]!.id, audio.id);
+    headerBytes = 80 * 1024;
+    await assert.rejects(readYoutubeScrapeSearch("oversized headers", {
+      cache: publicCacheFixture().cache, fetcher,
+    }), YoutubeScrapeUnavailableError);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
 });
 

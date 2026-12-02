@@ -189,9 +189,12 @@ def process(store: Store, sources: Sources, job: dict, companions=()):
                     demand_priority=demand_priority * 0.5,
                 )
             for expansion, kind, identifier, page in discovery.pages:
+                # Later pages of the same listing keep its priority, so a viewed album finishes.
+                same = kind == "album" == job["kind"] and identifier == job["provider_id"]
+                scale = 1 if same else 0.5
                 store.enqueue(
-                    conn, expansion, "global", kind, identifier, job["priority"] * 0.5, page,
-                    demand_priority=demand_priority * 0.5,
+                    conn, expansion, "global", kind, identifier, job["priority"] * scale, page,
+                    demand_priority=demand_priority * scale,
                 )
         if task == "mb-lookup":
             links = []

@@ -7,6 +7,7 @@ import type { CatalogQuery, ExternalCatalogItem, ExternalCatalogPage, RecordingS
 import { JsxEmit, ModuleKind, transpileModule } from "typescript";
 import * as jsx from "react/jsx-runtime";
 import * as albumModel from "../src/features/albums/album-model";
+import { interleaveByOrder } from "../src/components/music/detail-model";
 import { catalogPage } from "./helpers/music-fixtures";
 
 const { albumSelection, loadAlbumDetail, visibleBridgeRecordings } = albumModel;
@@ -116,4 +117,15 @@ test("direct catalog albums remain unfiltered and request audio only on an expli
   assert.equal(view.imports.length, 1);
   assert.equal((view.imports[0] as { token: string }).token, "fixture-token");
   assert.deepEqual(Object.keys(view.imports[0] as object), ["token"]);
+});
+
+test("a fully loaded album interleaves owned and not-imported songs in the catalog's track order", () => {
+  const library = [{ id: "tr_two" }, { id: "tr_bonus" }];
+  const catalog = [{ id: "cat_three" }, { id: "cat_one" }, { id: "cat_extra" }];
+  const rows = interleaveByOrder(library, catalog, ["cat_one", "tr_two", "cat_three"]);
+  assert.deepEqual(rows.map((row) => `${row.kind}:${row.item.id}`),
+    ["catalog:cat_one", "library:tr_two", "catalog:cat_three", "library:tr_bonus", "catalog:cat_extra"],
+    "listed songs follow source order; unlisted rows follow, owned songs first");
+  assert.deepEqual(interleaveByOrder(library, [], []).map((row) => row.item.id), ["tr_two", "tr_bonus"],
+    "without an order the library list is unchanged");
 });

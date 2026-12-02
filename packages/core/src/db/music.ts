@@ -54,3 +54,10 @@ export const musicExclusions = pgTable("music_exclusions", {
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   trackId: uuid("track_id").notNull().references(() => tracks.id, { onDelete: "cascade" }),
 }, (t) => [primaryKey({ columns: [t.userId, t.trackId] })]);
+/** Albums a listener saved; saving queues the album's songs for import without liking them. */
+export const musicSavedAlbums = pgTable("music_saved_albums", {
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  albumId: text("album_id").notNull(),
+  title: text("title").notNull(), artist: text("artist").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.userId, t.albumId] }), index("music_saved_albums_user_time_idx").on(t.userId, t.createdAt)]);

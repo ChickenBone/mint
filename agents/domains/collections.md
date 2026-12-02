@@ -33,25 +33,25 @@ Details: [sleeves and shelves](../sleeves-and-shelves.md) and [playback and libr
 - **Imported by:** [`acquisition`](acquisition.md), [`library`](library.md), [`mobile-contracts`](mobile-contracts.md), [`playback`](playback.md), [`providers`](providers.md), [`web-shell`](web-shell.md), [`workers`](workers.md)
 - **Live detail:** `npm run agents -- map collections` (exports, line counts, cross-domain import edges).
 
-### Owned files (29)
+### Owned files (34)
 
 - `apps/web/src/app/api/` `music/[...path]/route.ts`
 - `apps/web/src/app/app/` `collection/[id]/page.tsx`, `collection/page.tsx`, `collections/[id]/page.tsx`, `collections/page.tsx`, `discover/mixes/page.tsx`, `discover/page.tsx`, `liked/page.tsx`, `playlists/[id]/page.tsx`
-- `apps/web/src/components/app/` `collection-actions.tsx`, `discovery-shelves.tsx`, `music-discovery.tsx`, `music-item.tsx`, `music-track-list.tsx`, `native-collection-editor.tsx`, `native-likes.tsx`, `playlist-toggle.tsx`, `recommendation-shelf.tsx`, `track-music-actions.tsx`, `your-music.tsx`
-- `apps/web/src/lib/` `music-client.ts`, `music-discovery.ts`, `music-gestures.ts`, `music-store.ts`
-- `apps/web/tests/` `music-gestures.test.ts`, `music-platform.test.ts`
-- `packages/core/migrations/` `0006_music.sql`
+- `apps/web/src/components/app/` `collection-actions.tsx`, `discovery-shelves.tsx`, `music-discovery.tsx`, `music-item.tsx`, `music-track-list.tsx`, `native-collection-editor.tsx`, `native-likes.tsx`, `playlist-toggle.tsx`, `recommendation-shelf.tsx`, `save-album-button.tsx`, `saved-albums.tsx`, `track-music-actions.tsx`, `your-music.tsx`
+- `apps/web/src/lib/` `music-client.ts`, `music-discovery.ts`, `music-gestures.ts`, `music-store.ts`, `saved-albums.ts`
+- `apps/web/tests/` `music-gestures.test.ts`, `music-platform.test.ts`, `saved-albums.test.ts`
+- `packages/core/migrations/` `0006_music.sql`, `0022_saved_albums.sql`
 - `packages/core/src/` `music.ts`
 - `packages/core/src/db/` `music.ts`
 
 ### Validate
 
-Owned tests: 2.
+Owned tests: 3.
 
 ```bash
 npm run typecheck -w @mint/web
 npm run lint -w @mint/web
-npm exec -w @mint/web -- tsx --test --test-force-exit tests/music-gestures.test.ts tests/music-platform.test.ts
+npm exec -w @mint/web -- tsx --test --test-force-exit tests/music-gestures.test.ts tests/music-platform.test.ts tests/saved-albums.test.ts
 npm run typecheck -w @mint/core
 ```
 

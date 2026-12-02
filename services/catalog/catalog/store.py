@@ -14,7 +14,7 @@ from catalog.model import Entity, chart_weight, entity_key
 from catalog.providers import HOSTS, SOURCES, lookup_task, task_source
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 DEMAND_FLOOR = 75
 BULK_JOB_SQL = """(task IN ('mb-albums','mb-songs','mb-releases','mb-release','deezer-albums',
     'deezer-tracks','audius-tracks','ytm-artist','ytm-album','ytm-playlist','discogs-albums',
@@ -315,6 +315,31 @@ class Store:
                     in enumerate(discovery.links)
                 ]),),
             )
+        for album_key, expected, tracks in discovery.track_orders:
+            # A row records that the album's source listing was read, with its count when known.
+            conn.execute(
+                """INSERT INTO album_tracklists(album_key,expected)
+                   SELECT key,%s::integer FROM entities WHERE key=%s
+                   ON CONFLICT(album_key) DO UPDATE
+                   SET expected=coalesce(excluded.expected,album_tracklists.expected),
+                       observed_at=now()""",
+                (expected, album_key),
+            )
+            if tracks:
+                conn.execute(
+                    """INSERT INTO album_tracks(album_key,song_key,disc,position)
+                       SELECT DISTINCT ON (t.song_key) %s::text,t.song_key,t.disc,t.position
+                       FROM jsonb_to_recordset(%s) AS t(song_key text,disc integer,position integer)
+                       JOIN entities s ON s.key=t.song_key
+                       WHERE EXISTS (SELECT 1 FROM entities a WHERE a.key=%s)
+                       ORDER BY t.song_key,t.position
+                       ON CONFLICT(album_key,song_key) DO UPDATE
+                       SET disc=excluded.disc,position=excluded.position,observed_at=now()""",
+                    (album_key, Jsonb([
+                        {"song_key": key, "disc": disc, "position": position}
+                        for key, disc, position in tracks
+                    ]), album_key),
+                )
         for key, source, kind, identifier, url in discovery.links:
             if kind == "artist":
                 from catalog.identity import link_artist

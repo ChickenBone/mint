@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Agent } from "undici";
 import {
   audioSearchQueries,
   audioSearchSatisfied,
@@ -26,6 +27,8 @@ const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 const MAX_HTML_BYTES = 6 * 1024 * 1024;
 const MAX_RESULTS = 10;
 const MAX_NODES = 80_000;
+// YouTube's response headers exceed Node fetch's default 16 KiB limit.
+const metadataAgent = new Agent({ maxHeaderSize: 64 * 1024 });
 
 const videoSchema = z.object({
   id: z.string().regex(VIDEO_ID),
@@ -323,6 +326,7 @@ async function page(url: URL, signal: AbortSignal, fetcher: typeof fetch, redire
       credentials: "omit" as const,
       cache: "no-store" as const,
       signal,
+      dispatcher: metadataAgent,
     };
     response = await fetcher(url, request);
   } catch (error) {

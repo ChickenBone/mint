@@ -1,24 +1,32 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Disc3 } from "lucide-react";
 import type { CatalogCollectionAlbum, RecordingSearchItem } from "@/lib/music-requests";
 import { playerItemSchema, type PlayerItem } from "@/lib/player-protocol";
 import { useRealtime } from "@/components/realtime";
-import { ExternalRecording, requestCatalogRecording, type RequestState } from "./global-search";
+import { ExternalRecording, isCatalogSearchSong, requestCatalogRecording, type RequestState } from "./global-search";
 import { usePlayer } from "./player";
 
 export type CatalogCollection = { items: RecordingSearchItem[]; albums: CatalogCollectionAlbum[] };
-type CollectionState = { id: string; data?: CatalogCollection; error?: string };
+type CollectionState = { id: string; data?: CatalogCollection; error?: string; hydrating?: boolean };
+
+// A viewed album's tracklist is fetched by the catalog on demand; re-read it until it settles.
+// Stays under the collection route's 20/minute limit including the server's own hydration wait.
+const HYDRATE_POLL_MS = 4_000;
+const HYDRATE_POLLS = 12;
 
 /** Catalog songs and correlated albums for an artist or album page that the library cannot play yet. */
 export function useCatalogCollection(id: string | null) {
   const [state, setState] = useState<CollectionState | null>(null);
   const [retry, setRetry] = useState(0);
+  const polls = useRef({ id: null as string | null, count: 0 });
   useEffect(() => {
     if (!id) return;
+    if (polls.current.id !== id) polls.current = { id, count: 0 };
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     fetch(`/api/music/search/collection?id=${encodeURIComponent(id)}`, { cache: "no-store", credentials: "same-origin", signal: controller.signal })
       .then(async (response) => {
         const body = await response.json().catch(() => ({}));
@@ -27,14 +35,24 @@ export function useCatalogCollection(id: string | null) {
         const status = body.catalog?.status;
         const error = status === "not_configured" ? "The search catalog is not configured." :
           status === "unavailable" ? "The search catalog is unavailable. Try again shortly." : undefined;
-        setState({ id, data: { items: body.items as RecordingSearchItem[], albums: Array.isArray(body.albums) ? body.albums as CatalogCollectionAlbum[] : [] }, error });
+        const songs = Array.isArray(body.songs) ? body.songs.filter(isCatalogSearchSong) : [];
+        const rows = [...body.items as RecordingSearchItem[], ...songs];
+        // Album pages: catalog rows in the source's track order.
+        const rank = new Map<unknown, number>(Array.isArray(body.order) ? body.order.map((key: unknown, index: number) => [key, index]) : []);
+        const position = (item: RecordingSearchItem) => rank.get(item.id) ?? Number.MAX_SAFE_INTEGER;
+        const items = rows.map((item, index) => ({ item, index }))
+          .sort((a, b) => position(a.item) - position(b.item) || a.index - b.index).map(({ item }) => item);
+        const hydrating = body.completeness?.status === "hydrating" && polls.current.count < HYDRATE_POLLS;
+        setState({ id, data: { items, albums: Array.isArray(body.albums) ? body.albums as CatalogCollectionAlbum[] : [] }, error, hydrating });
+        if (hydrating) timer = setTimeout(() => { polls.current.count += 1; setRetry((count) => count + 1); }, HYDRATE_POLL_MS);
       }).catch((error: unknown) => {
         if (!controller.signal.aborted) setState({ id, error: error instanceof Error ? error.message : "The music catalog could not be reached." });
       });
-    return () => controller.abort();
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [id, retry]);
   const current = id && state?.id === id ? state : null;
-  return { data: current?.data, error: current?.error, loading: !!id && !current, retry: () => setRetry((count) => count + 1) };
+  return { data: current?.data, error: current?.error, loading: !!id && !current, hydrating: !!current?.hydrating,
+    retry: () => { polls.current.count = 0; setRetry((count) => count + 1); } };
 }
 
 export { catalogQueryMatches } from "./catalog-artist-albums";

@@ -10,6 +10,7 @@ import { artistPlayerId, collectionIdentity, type CatalogPage, type PlayerCollec
 import { collectionFromParams, collectionParams, fetchCatalog, metadataFilterKeys } from "@/lib/browser-catalog";
 import { formatDuration } from "@/lib/format";
 import { CollectionActions } from "./collection-actions";
+import { SaveAlbumButton } from "./save-album-button";
 import { CatalogAlbumCards, CatalogCollectionRows, catalogQueryMatches, useCatalogCollection } from "./catalog-collection-songs";
 import { TrackMenuButton, usePlayer } from "./player";
 import { AlbumLink, ArtistLink } from "./music-links";
@@ -145,7 +146,7 @@ export function MusicBrowser({ initialCollection }: { initialCollection?: Player
     (!albumFilter || item.album === albumFilter) && (!q || catalogQueryMatches(q, item.title, item.artist, item.album))) : [];
   const catalogAlbums = type === "album" && lastPage ? (catalog.data?.albums ?? []).filter((album) => !q || catalogQueryMatches(q, album.title, album.artist)) : [];
   const catalogCount = type === "track" ? catalogSongs.length : catalogAlbums.length;
-  const catalogPending = !!catalogId && catalog.loading;
+  const catalogPending = !!catalogId && (catalog.loading || (collection.kind === "album" && catalog.hydrating));
   const displayedAlbums = type === "album" ? [
     ...(page?.items ?? []).map((item) => ({ title: item.title, artist: item.artist ?? decoded?.artist ?? "" })),
     ...catalogAlbums,
@@ -177,7 +178,8 @@ export function MusicBrowser({ initialCollection }: { initialCollection?: Player
         </p>
       </div>
     </header>}
-    {collection.kind !== "library" && <ActionBar collection={collection} title={title} first={first} empty={!first} />}
+    {collection.kind !== "library" && <ActionBar collection={collection} title={title} first={first} empty={!first}
+      onAlbumSaved={catalog.retry} />}
     <div className="mb-5 flex flex-wrap items-center gap-3">
       {collection.kind === "artist" && <h2 className="mr-2 text-2xl font-bold">{type === "track" ? "All songs" : "Albums"}</h2>}
       {collection.kind === "album" && <h2 className="sr-only">Songs</h2>}
@@ -287,10 +289,11 @@ export function MusicBrowser({ initialCollection }: { initialCollection?: Player
     {page && (page.items.length > 0 || catalogCount > 0) && <p role="status" aria-live="polite" className="mb-3 text-sm text-muted tabular">
       {page.total > page.items.length ? `${(start + 1).toLocaleString()}–${Math.min(start + page.items.length, page.total).toLocaleString()} of ${page.total.toLocaleString()} ${labels[type].toLocaleLowerCase()}` : countLabel(page.total, type)}
       {catalogCount > 0 && ` · ${catalogCount.toLocaleString()} more not imported yet`}
+      {collection.kind === "album" && catalog.hydrating && " · finding the rest of this album…"}
     </p>}
     {error ? <div role="alert" className="py-8"><p className="max-w-prose text-warn">{online ? error : "You’re offline. Browsing needs a connection; downloaded songs are still in Your Library → Downloads."}</p><div className="mt-4 flex flex-wrap gap-3"><button type="button" className="min-h-11 rounded-full bg-elevated px-5 hover:bg-hover" onClick={() => setRetry((n) => n + 1)}>Try again</button>{!online && <Link href="/app/collection?tab=downloads" className="inline-flex min-h-11 items-center rounded-full border border-line px-5 text-sm font-semibold hover:bg-hover">Open Downloads</Link>}</div></div>
       : !page ? <p role="status" className="py-12 text-muted">Loading…</p>
-      : !page.items.length && !catalogCount && catalogPending ? <p role="status" className="py-12 text-muted">Loading…</p>
+      : !page.items.length && !catalogCount && catalogPending ? <p role="status" className="py-12 text-muted">{catalog.hydrating ? "Finding this album’s songs…" : "Loading…"}</p>
       : !page.items.length && !catalogCount && catalog.error ? null
       : !page.items.length && !catalogCount ? <div className="py-12"><h2 className="text-xl font-semibold">{q ? `No results for “${q}”` : "Nothing here yet"}</h2><p className="mt-3 max-w-prose text-sm leading-relaxed text-muted">
         {q ? "Check the spelling, or try fewer words."
@@ -345,7 +348,7 @@ function CatalogSearch({ query, label }: { query: string; label: string }) {
   </label>;
 }
 
-function ActionBar({ collection, title, first, empty }: { collection: PlayerCollection; title: string; first?: PlayerItem; empty: boolean }) {
+function ActionBar({ collection, title, first, empty, onAlbumSaved }: { collection: PlayerCollection; title: string; first?: PlayerItem; empty: boolean; onAlbumSaved(): void }) {
   const player = usePlayer();
   if (!player) return null;
   const noun = collection.kind === "artist" ? "artist" : "album";
@@ -361,6 +364,7 @@ function ActionBar({ collection, title, first, empty }: { collection: PlayerColl
     <button type="button" aria-label={`Shuffle ${noun}`} disabled={disabled}
       onClick={() => player.command({ action: "collection", collection, shuffle: true })}
       className="grid size-11 place-items-center rounded-full text-muted hover:text-fg disabled:opacity-40"><Shuffle className="size-6" aria-hidden /></button>
+    {collection.kind === "album" && <SaveAlbumButton albumId={collection.id} title={title} onSaved={onAlbumSaved} />}
     <Link href={`/app/collection?${download}`} aria-label={`Download ${noun}`} aria-disabled={empty || undefined}
       className={`grid size-11 place-items-center rounded-full text-muted hover:text-fg ${empty ? "pointer-events-none opacity-40" : ""}`}><ArrowDownCircle className="size-6" aria-hidden /></Link>
     {first && <TrackMenuButton item={{ id: collection.kind === "album" || collection.kind === "artist" ? collection.id : first.id, type: collection.kind === "artist" ? "artist" : "album", title, artist: first.artist, artistId: first.artistId, thumb: first.thumb }} />}

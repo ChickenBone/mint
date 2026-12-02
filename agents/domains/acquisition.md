@@ -12,13 +12,14 @@
 - Originals are read-only. Confident upgrades are stored separately and verified by media inspection. A FLAC codec does not prove lossless provenance.
 - Matching is conservative: artist, title, compatible album/version and duration. Ambiguous editions are never silently reused or replaced. A pinned recording carries through downstream matching.
 - YouTube selection shares the audio-only policy in `@mint/core/matching`: artist-associated official audio, VEVO audio, Topic audio, then view-count-ranked eligible lyrics. Music videos are never a fallback, even when pinned or suggested by AI; missing source metadata needs review, not fabricated evidence.
-- Clean YouTube imports stay pinned without search; unsafe imports retain an atomic original-ID alias and re-match clean audio in acquisition, without trusting the imported duration. Exact source collisions merge references, never fuzzy recordings. Data API sync re-matches have a bounded Pacific-day Redis search budget and shared exhaustion cooldown. Explicit pasted pins are never substituted. Legacy pending music-video pins need review; acquired files remain untouched.
+- Clean YouTube imports stay pinned; unsafe imports retain an atomic original-ID alias and re-match without trusting imported duration. Exact source collisions merge references, never fuzzy recordings. Data API re-matches use a bounded Pacific-day Redis budget and shared cooldown. Explicit pins are never substituted. Pending music-video pins need review; acquired files stay untouched.
 - Public-page source metadata is opt-in only after the operator obtains written YouTube permission. Matching and pin/claim checks use the same bounded server-only adapter, approved-member checks and shared Redis throttling; they do not fall back to the Data API, send account credentials, cache page/stream data or bypass access refusals. Personal likes and playlist sync still use the Data API.
 - Requests are signed, account-bound, deduplicated and use the existing job lifecycle. If identity or source is insufficient, expose a resolution flow instead of success-shaped queueing.
-- Catalog-only imports persist a catalog key and resolve before audio lookup. Ambiguous identities stop for review; authenticated catalog ingestion retains shared budgets/backoff.
+- Catalog imports use normal acquisition and safe YouTube scoring; a missing or ambiguous MusicBrainz ID never gates independent audio evidence. Never bind guessed recording/edition IDs. Catalog/provider backoff remains authoritative.
 - Member-request, chart and worker acquisition identity searches use Mint's metadata catalog, never live MusicBrainz search or a direct-provider fallback. Distinguish an unavailable catalog from a valid no-match; catalog outages may continue only with independently sufficient safe-audio evidence and otherwise retry.
 - Worker source-selection warnings include bounded per-candidate kind, duration, validated views and rejection evidence plus search-round counts; aggregate user errors alone cannot establish an incident's cause. Keep descriptions, credentials and media URLs out of this trace.
-- Ambiguous imports may carry exact-identity official non-video catalog lengths in acquisition job state, including studio recordings on compilations but not other secondary release types. Reject catalog video flags and incompatible disambiguation versions. Require every source to match one when supplied; Topic and lyric sources need catalog duration evidence. Persist the selected supporting length before pin/claim checks, without pinning an arbitrary ambiguous recording ID.
+- Official non-video lengths or independent-channel consensus can corroborate automatic audio. Persist the supporting or verified source length before delivery, never guessed recording IDs. See [source evidence](../integrations-and-charts.md#automatic-source-evidence).
+- Omitted guest credits need near-exact length corroboration; explicit guests, conflicting credits and edition vetoes remain strict.
 - Later provider failures retain already-eligible candidate evidence with degradation logging; without that evidence, quota/transient errors stay retryable. Catalog outages may use independently sufficient official/VEVO audio, never fabricated Topic/lyric duration evidence. Refused authorization and explicit pin safety are not bypassed.
 - YouTube audio-source selection alone may ignore standalone remaster labels when duration evidence exists, and may accept unlabelled artist-channel uploads only with an exact (2.5-second) expected-duration match, non-VEVO channel and no teaser/live/session/full-album terms; they rank last and are never clean sync imports. Catalog/chart/library matching still preserves remaster qualifiers. A credit-free fourth search round runs only when nothing is eligible. `npm run -w @mint/worker match-report -- <worker.log>` tallies closest rejection reasons.
 - Reviewable-but-unproven candidates become `sourceChoices` and fail with detail "Needs a source"; members pick only from that list (`apps/web/src/lib/track-sources.ts`, `/api/music/sources/:id`). "Wrong audio" appends the current video to `blockedVideoIds`, which automatic selection must never pick. Downloaded files are length-checked before finalizing.
@@ -46,7 +47,7 @@ Details: [integrations and charts](../integrations-and-charts.md).
 - **Imported by:** [`analysis`](analysis.md), [`collections`](collections.md), [`library`](library.md), [`platform`](platform.md), [`providers`](providers.md), [`realtime`](realtime.md), [`web-shell`](web-shell.md), [`workers`](workers.md)
 - **Live detail:** `npm run agents -- map acquisition` (exports, line counts, cross-domain import edges).
 
-### Owned files (48)
+### Owned files (47)
 
 - `apps/web/src/app/app/` `downloads/page.tsx`, `jobs/page.tsx`
 - `apps/web/src/components/` `pipeline-board.tsx`, `stage-badge.tsx`
@@ -55,7 +56,7 @@ Details: [integrations and charts](../integrations-and-charts.md).
 - `apps/web/tests/` `admin-failed-jobs.test.ts`, `backlog.test.ts`, `failed-pipeline-jobs.test.ts`, `music-requests.test.ts`
 - `apps/worker/src/` `audio-regression-capture.ts`, `audio-regression.test.ts`, `audio-regression.ts`, `existing-track.ts`, `integrations.ts`, `match-report.ts`, `media.ts`, `music-requests.test.ts`, `parse.test.ts`, `parse.ts`, `track-state.ts`
 - `apps/worker/src/fixtures/` `audio-regression.json`
-- `apps/worker/src/jobs/` `acquire.ts`, `catalog-request.ts`, `finalize.ts`, `media.integration.test.ts`, `search-request-enrichment.ts`, `torbox-bridge.integration.test.ts`, `torbox-bridge.ts`
+- `apps/worker/src/jobs/` `acquire.ts`, `finalize.ts`, `media.integration.test.ts`, `search-request-enrichment.ts`, `torbox-bridge.integration.test.ts`, `torbox-bridge.ts`
 - `apps/worker/src/services/` `cobalt.ts`, `lidarr.ts`, `matching-classifier.ts`, `musicbrainz.ts`, `prowlarr.test.ts`, `prowlarr.ts`, `torbox.test.ts`, `torbox.ts`
 - `packages/core/migrations/` `0002_drop_previews.sql`
 - `packages/core/src/` `stages.ts`, `track-state.ts`, `youtube-scrape.test.ts`, `youtube-scrape.ts`

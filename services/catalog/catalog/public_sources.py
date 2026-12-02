@@ -2,7 +2,7 @@ import re
 
 from catalog.model import Entity, entity_key, provider_id, text
 from catalog.providers import canonical_url
-from catalog.youtube import Discovery
+from catalog.youtube import Discovery, track_count, track_number
 
 
 def request_url(job):
@@ -139,6 +139,13 @@ def deezer_entity(kind, row, quality=1):
     )
 
 
+def deezer_track(song, row, fallback):
+    disc = track_count(row.get("disk_number"))
+    return song.key, disc if disc and disc <= 100 else None, track_number(
+        row.get("track_position"), fallback
+    )
+
+
 def parse(job, payload):
     source, task, kind = job["source"], job["task"], job["kind"]
     if source == "discogs":
@@ -189,14 +196,16 @@ def parse(job, payload):
                     ("deezer-albums", "artist", job["provider_id"], job["page"] + 100)
                 )
         elif task == "deezer-tracks":
-            for row in rows(payload["data"], 100):
-                result.entities.append(
-                    deezer_entity(
-                        "song",
-                        {**row, "album": {"id": job["provider_id"], "title": ""}},
-                        0,
-                    )
+            tracks = []
+            for index, row in enumerate(rows(payload["data"], 100)):
+                song = deezer_entity(
+                    "song", {**row, "album": {"id": job["provider_id"], "title": ""}}, 0
                 )
+                result.entities.append(song)
+                tracks.append(deezer_track(song, row, job["page"] + index + 1))
+            result.track_orders.append(
+                (entity_key("global", "album", job["provider_id"], "deezer"), None, tracks)
+            )
             if payload.get("next"):
                 if job["page"] >= 10000:
                     raise ValueError("Deezer track pagination budget exceeded")
@@ -210,18 +219,22 @@ def parse(job, payload):
             result.entities.append(parent)
             if kind == "album":
                 tracks = rows(payload.get("tracks", {}).get("data", []), 100)
-                for row in tracks:
-                    result.entities.append(
-                        deezer_entity(
-                            "song",
-                            {
-                                **row,
-                                "album": {"id": parent.provider_id, "title": parent.title},
-                                "artist": row.get("artist") or payload.get("artist"),
-                            },
-                            0,
-                        )
+                listed = []
+                for index, row in enumerate(tracks):
+                    song = deezer_entity(
+                        "song",
+                        {
+                            **row,
+                            "album": {"id": parent.provider_id, "title": parent.title},
+                            "artist": row.get("artist") or payload.get("artist"),
+                        },
+                        0,
                     )
+                    result.entities.append(song)
+                    listed.append(deezer_track(song, row, index + 1))
+                result.track_orders.append(
+                    (parent.key, track_count(payload.get("nb_tracks")) or len(tracks), listed)
+                )
                 if payload.get("tracks", {}).get("next") or payload.get(
                     "nb_tracks", len(tracks)
                 ) > len(tracks):

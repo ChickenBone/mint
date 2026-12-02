@@ -173,9 +173,9 @@ test("catalog search collapses duplicate recordings of one song onto its own-alb
 });
 
 test("recording groups preserve explicit version and duration conflicts without transitive unknown-length bridges", () => {
-  const album = { key: "album:one", title: "First Album", artist: "Fixture Artist" };
-  const otherAlbum = { key: "album:two", title: "First Album (Deluxe)", artist: "Fixture Artist" };
-  const compilation = { key: "album:compilation", title: "Compilation", artist: "Various Artists" };
+  const album = { key: "album:one", source: "musicbrainz", title: "First Album", artist: "Fixture Artist" };
+  const otherAlbum = { key: "album:two", source: "musicbrainz", title: "First Album (Deluxe)", artist: "Fixture Artist" };
+  const compilation = { key: "album:compilation", source: "musicbrainz", title: "Compilation", artist: "Various Artists" };
   const candidate = (id: string, durationSec: number | null, albums: typeof album[], title = "Song",
     artistKeys = ["artist:fixture"]): RecordingVersionCandidate => ({
     item: { id, title, artist: "Fixture Artist", album: null, durationSec }, artistKeys, albums,
@@ -335,12 +335,138 @@ test("album pages preserve edition labels and do not combine same-name release g
   }
 });
 
+test("collections list catalog songs without MusicBrainz IDs, even beside owned songs lacking a release group", async () => {
+  const env = { MINT_CATALOG_URL: "http://catalog.test" }, artist = "Fixture Artist", title = "Provider Album";
+  const mbAlbum = { key: `musicbrainz:global:album:${randomUUID()}`, source: "musicbrainz", kind: "album",
+    provider_id: "mb", title, artist, album: null };
+  const listing = { key: "deezer:global:album:1", source: "deezer", kind: "album", provider_id: "1", title, artist, album: null };
+  const song = (id: number, name: string) => ({ key: `deezer:global:song:${id}`, source: "deezer", kind: "song",
+    provider_id: String(id), title: name, artist, album: title });
+  const songs = [song(1, "Owned Song"), song(2, "Missing Song (feat. Guest)"), song(3, "Another Missing")];
+  const elsewhere = { ...song(4, "Owned Song"), album: "Other Album" };
+  const bootleg = { ...mbAlbum, key: `musicbrainz:global:album:${randomUUID()}`, title: "Bootleg Tape" };
+  const explicit = { ...listing, key: "deezer:global:album:2", provider_id: "2", title: "Second Album" };
+  const clean = { ...explicit, key: "deezer:global:album:3", provider_id: "3" };
+  const lookedUp: string[] = [];
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/search") return Response.json({ mode: "hybrid",
+      results: url.searchParams.get("kind") === "album" ? [mbAlbum, listing, bootleg, explicit, clean] : [...songs, elsewhere] });
+    const key = decodeURIComponent(url.pathname.slice("/v1/entities/".length));
+    lookedUp.push(key);
+    if (key === mbAlbum.key) return Response.json({ entity: mbAlbum });
+    if (key === listing.key) return Response.json({ entity: listing,
+      edges: songs.map((item) => ({ source: item.key, target: key, relation: "album" })) });
+    if (key === elsewhere.key) return Response.json({ entity: elsewhere });
+    return Response.json({ entity: songs.find((item) => item.key === key)!,
+      edges: [{ source: key, target: listing.key, relation: "album" }] });
+  };
+  const globalDb = globalThis as unknown as { __mintDb?: unknown }, previous = globalDb.__mintDb;
+  const secret = process.env.MINT_SIGNING_SECRET;
+  globalDb.__mintDb = { db: {
+    select: (selection: Record<string, unknown>) => ({ from: () => ({ where: () => ({
+      limit: async () => "recordingId" in selection ? [] : [{ album: title, releaseGroupId: null, title: "Owned Song" }],
+    }) }) }),
+    execute: async () => ({ rows: [] }),
+  } };
+  process.env.MINT_SIGNING_SECRET = "music-request-fixture-secret-at-least-32-characters";
+  try {
+    const albumPage = await catalogCollectionRecordings("owner", albumPlayerId(artist, title), { catalog: { env, fetcher } });
+    assert.deepEqual(albumPage.songs.map((item) => item.id), [songs[1]!.key, songs[2]!.key],
+      "an owned song without a release group must not hide the rest of its album");
+    assert.equal(readRequestCatalogSong("owner", albumPage.songs[0]!.token).key, songs[1]!.key);
+    assert.ok(!lookedUp.includes(mbAlbum.key), "a streaming listing is used without consulting the MusicBrainz album");
+    const artistPage = await catalogCollectionRecordings("owner", artistPlayerId(artist), { catalog: { env, fetcher } });
+    assert.deepEqual(artistPage.songs.map((item) => item.id), [songs[1]!.key, songs[2]!.key, elsewhere.key],
+      "only the owned album's copy is hidden; the same title on another album stays requestable");
+    assert.deepEqual(artistPage.albums.map((item) => item.title), ["Second Album"],
+      "artist pages list streaming albums once per title and hide MusicBrainz-only releases");
+  } finally {
+    globalDb.__mintDb = previous;
+    if (secret === undefined) delete process.env.MINT_SIGNING_SECRET; else process.env.MINT_SIGNING_SECRET = secret;
+  }
+});
+
+test("album pages hydrate the catalog listing and report source track order and completeness", async () => {
+  const env = { MINT_CATALOG_URL: "http://catalog.test", CATALOG_DEMAND_TOKEN: "d".repeat(40) };
+  const artist = "Fixture Artist", title = "Ordered Album";
+  const listing = { key: "deezer:global:album:7", source: "deezer", kind: "album", provider_id: "7", title, artist, album: null };
+  const song = (id: number, name: string) => ({ key: `deezer:global:song:${id}`, source: "deezer", kind: "song",
+    provider_id: String(id), title: name, artist, album: title });
+  // Keys sort differently from the album's track order.
+  const tracks = [song(9, "Opening"), song(1, "Second"), song(5, "Closing")];
+  const hydrateBodies: unknown[] = [];
+  let sibling: "none" | "complete" | "editions" = "none";
+  const other = { ...listing, key: "ytmusic:global:album:x", source: "ytmusic", provider_id: "x" };
+  // A release-group listing spans editions: two recordings of "Opening" with different lengths.
+  const editions = [randomUUID(), randomUUID()].map((id, index) => ({ key: `musicbrainz:global:song:${id}`, source: "musicbrainz",
+    kind: "song", provider_id: id, title: "Opening", artist, album: title, duration_ms: 200_000 + index * 120_000 }));
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/search") return Response.json({ mode: "hybrid",
+      results: url.searchParams.get("kind") === "album" ? sibling === "none" ? [listing] : [listing, other] : [] });
+    if (url.pathname === "/v1/albums/hydrate") {
+      hydrateBodies.push(JSON.parse(String(init?.body)));
+      const hydrating = { key: listing.key, source: "deezer", title, artist, url: null,
+        expected: 4, observed: 3, status: "hydrating", tracks_truncated: false,
+        tracks: tracks.map((item, index) => ({ ...item, url: null, disc: 1, position: index + 1, duration_ms: 200_000 })) };
+      // A complete listing of the same album with its own copies, listing "Closing" before "Opening".
+      const complete = { ...hydrating, key: other.key, source: "ytmusic", expected: 2, observed: 2, status: "complete",
+        tracks: [tracks[2]!, tracks[0]!].map((item, index) => ({ ...item, key: `ytmusic:global:song:${index}`, source: "ytmusic",
+          url: null, disc: 1, position: index + 1, duration_ms: 200_000 })) };
+      const releaseGroup = { ...hydrating, key: `musicbrainz:global:album:${randomUUID()}`, source: "musicbrainz", expected: null,
+        observed: 2, status: "complete", tracks: editions.map((item) => ({ ...item, url: null, disc: 1, position: 1 })) };
+      return Response.json({ missing: [], albums: sibling === "none" ? [hydrating] : sibling === "complete"
+        ? [hydrating, complete] : [hydrating, releaseGroup] });
+    }
+    const key = decodeURIComponent(url.pathname.slice("/v1/entities/".length));
+    const edition = editions.find((item) => item.key === key);
+    if (edition) return Response.json({ entity: edition, annotations: { duration_ms: edition.duration_ms },
+      edges: [{ source: key, target: listing.key, relation: "album" }] });
+    return Response.json({ entity: tracks.find((item) => item.key === key)!,
+      edges: [{ source: key, target: listing.key, relation: "album" }] });
+  };
+  const globalDb = globalThis as unknown as { __mintDb?: unknown }, previous = globalDb.__mintDb;
+  const secret = process.env.MINT_SIGNING_SECRET;
+  let owned: Array<{ id: string; album: string; releaseGroupId: string | null; title: string }> = [];
+  globalDb.__mintDb = { db: {
+    select: (selection: object) => ({ from: () => ({ where: () => ({ limit: async () => "releaseGroupId" in selection ? owned : [] }) }) }),
+    execute: async () => ({ rows: [] }),
+  } };
+  process.env.MINT_SIGNING_SECRET = "music-request-fixture-secret-at-least-32-characters";
+  try {
+    const page = await catalogCollectionRecordings("owner", albumPlayerId(artist, title), { catalog: { env, fetcher }, hydrateWaitMs: 0 });
+    assert.deepEqual(hydrateBodies, [{ keys: [listing.key], wait_ms: 0 }]);
+    assert.deepEqual(page.order, tracks.map((item) => item.key), "rows follow the source's track positions");
+    assert.deepEqual(page.completeness, { status: "hydrating", expected: 4, observed: 3 });
+    owned = [{ id: "tr_owned_second", album: title, releaseGroupId: null, title: "Second" }];
+    const withOwned = await catalogCollectionRecordings("owner", albumPlayerId(artist, title), { catalog: { env, fetcher }, hydrateWaitMs: 0 });
+    assert.deepEqual(withOwned.order, [tracks[0]!.key, "tr_owned_second", tracks[2]!.key],
+      "an owned song takes its catalog position, replacing the catalog row, so the album reads as one ordered list");
+    owned = [];
+    sibling = "complete";
+    const settled = await catalogCollectionRecordings("owner", albumPlayerId(artist, title), { catalog: { env, fetcher }, hydrateWaitMs: 0 });
+    assert.deepEqual(settled.completeness, { status: "complete", expected: 2, observed: 2 },
+      "a complete listing settles the album even while another edition is still hydrating");
+    assert.deepEqual(settled.order, [tracks[2]!.key, tracks[0]!.key, tracks[1]!.key],
+      "the complete listing sets the order and copies of its songs share their rank");
+    sibling = "editions";
+    const merged = await catalogCollectionRecordings("owner", albumPlayerId(artist, title), { catalog: { env, fetcher }, hydrateWaitMs: 0 });
+    assert.deepEqual([...merged.items, ...merged.songs].map((item) => item.title).sort(), ["Closing", "Opening", "Second"],
+      "an album page lists each song once, not every edition's recording");
+  } finally {
+    globalDb.__mintDb = previous;
+    if (secret === undefined) delete process.env.MINT_SIGNING_SECRET; else process.env.MINT_SIGNING_SECRET = secret;
+  }
+});
+
 test("graph-only album tracks require shared release evidence before binding a recording", async () => {
   const env = { MINT_CATALOG_URL: "http://catalog.test" }, artist = "Fixture Artist";
-  const album = { key: "ytmusic:global:album:one", source: "ytmusic", kind: "album", provider_id: "one",
+  // Streaming listings stay keyed; recording binding applies only to other graph sources.
+  const album = { key: "discogs:global:album:one", source: "discogs", kind: "album", provider_id: "one",
     title: "Fixture Album", artist, album: null };
-  const otherAlbum = { ...album, key: "ytmusic:global:album:other", provider_id: "other", title: "Other Album" };
-  const graphSong = { key: "ytmusic:global:song:one", source: "ytmusic", kind: "song", provider_id: "one",
+  const otherAlbum = { ...album, key: "discogs:global:album:other", provider_id: "other", title: "Other Album" };
+  const graphSong = { key: "discogs:global:song:one", source: "discogs", kind: "song", provider_id: "one",
     title: "Fixture Song", artist, album: album.title };
   const identified = Array.from({ length: 2 }, () => {
     const id = randomUUID();

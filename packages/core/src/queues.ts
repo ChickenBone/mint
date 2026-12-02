@@ -25,10 +25,6 @@ export interface AcquireJob {
   local?: boolean;
   /** How many times this download has waited for a busy YouTube search. */
   youtubeWaits?: number;
-  /** First catalog identity attempt (epoch ms); persists across retries for the 24-hour wait bound. */
-  catalogIdentityStartedAt?: number;
-  /** Persisted catalog identity lookup count, used for capped exponential retry backoff. */
-  catalogIdentityAttempts?: number;
   /** Exact-identity official catalog lengths for an unresolved imported recording. */
   officialDurationsSec?: number[];
   /** YouTube video IDs the metadata catalog links to this recording; read before any search. */

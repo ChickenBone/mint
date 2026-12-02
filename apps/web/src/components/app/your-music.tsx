@@ -24,6 +24,7 @@ import { Downloads } from "./downloads";
 import { ListeningHistory } from "./listening-history";
 import { LiveTrackList } from "./live-track-list";
 import { NativeLikes } from "./native-likes";
+import { SavedAlbums } from "./saved-albums";
 import { PageHeader } from "./page-header";
 import { TrackMenuButton } from "./player";
 import { MusicItem } from "./music-item";
@@ -502,6 +503,7 @@ export function YourMusic({
         tabs={[
           { value: "playlists", label: "Playlists", content: playlistsContent },
           { value: "likes", label: "Liked songs", content: likesContent },
+          { value: "albums", label: "Albums", content: <div className="pt-6"><SavedAlbums /></div> },
           {
             value: "downloads",
             label: "Downloads",

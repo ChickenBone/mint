@@ -53,14 +53,34 @@ Available songs use native player/queue behavior and Plex-first art. Missing son
 Reuse signed account-bound recording resolution, ownership, deduplication and the existing job lifecycle. Pin a selected recording through downstream matching so acquisition cannot substitute a same-name edition. If identity/source is insufficient, expose a resolution flow instead of success-shaped queueing.
 
 An explicit import/like of a catalog song without a recording MBID creates a
-deduplicated pending request, not permission to download a guessed match. The
-acquisition worker resolves its catalog key against one compatible recording,
-using exact title/artist/version and album or duration corroboration. Missing
-metadata requests authenticated catalog ingestion and waits with bounded retries.
-Ambiguous, incomplete or conflicting identities stop in the existing failed/retry
-flow without audio acquisition. Browsing/searching alone still creates no tracks.
+deduplicated pending request. Catalog identity lookup supplies compatible metadata
+when available, but missing or ambiguous recording IDs do not gate independently
+corroborated, audio-only YouTube selection. Never bind a guessed recording or edition.
+Sparse lead-artist credits may expand to the upload's featured credits only with
+near-exact length evidence; explicitly requested guests and versions still must match.
+Insufficient source evidence remains reviewable, and provider failures retain backoff
+and retry rather than becoming invented matches. Browsing/searching alone creates no tracks.
 Configure the same `CATALOG_DEMAND_TOKEN` on Mint's worker and catalog search
 service for background enrichment; upstream reads retain the catalog crawler's
 shared host budgets, pause controls and backoff.
+
+### Automatic source evidence
+
+Exact-identity official non-video catalog lengths may support ambiguous requests,
+including studio recordings on compilations but not other secondary release types.
+Reject catalog video flags and incompatible versions; retain compatible alternative
+lengths in job state without pinning a guessed recording. Otherwise, distinct channels
+agreeing within 2.5 seconds can supply an inferred length, but an equally supported
+rival length or conflicting featured credits prevents consensus. Three agreeing channels
+provide stronger evidence for low-reach lyrics than two; duplicate channels never count
+twice, and lyric view counts must still be validated.
+
+Parenthesized artist features parse as credits. Sparse primary-artist metadata may
+accept added upload guests only with near-exact (2.5-second) supporting length;
+explicit requested guests still must match. Clean labels and other edition vetoes
+remain separate from presentation labels. Persist the supporting or verified selected
+source length before delivery and validate the actual downloaded audio against it.
+YouTube metadata uses a scoped, bounded response-header transport; do not replace
+transport failures with guessed identity or disable authorization/body limits.
 
 Recommendations and Spotify sync do not silently acquire music. YouTube sync's explicitly enabled acquisition and a member's explicit missing-song/chart request are different product flows.

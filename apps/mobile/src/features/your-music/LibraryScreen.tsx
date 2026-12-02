@@ -87,11 +87,21 @@ export function LibraryScreen() {
         </Pressable>) : null}
         {folder !== "all" && !library.data.native.collections.some((collection) => collection.folderId === folder) ? <Notice title="No playlists in this folder" message="Choose All playlists to see your other collections." /> : null}
         {!library.data.native.collections.length && !library.data.catalog.items.some((item) => item.playlistSource === "spotify") ? <Notice title="A playlist for every mood" message="Create a playlist, then add songs from their song options." /> : null}
-      </Section> : <Section title={filter === "track" ? "Songs" : filter === "album" ? "Albums" : "Artists"}>
+      </Section> : null}
+      {filter === "album" && library.data.savedAlbums.length ? <Section title="Saved albums">
+        {library.data.savedAlbums.map((album) => <Pressable key={album.id} style={s.collection} accessibilityRole="button"
+          accessibilityLabel={`Open album ${album.title} by ${album.artist}`} onPress={() => router.push({ pathname: "/album/[id]", params: { id: album.id } })}>
+          <Artwork uri={album.artworkUrl ? api?.artworkUrl(album.artworkUrl) : undefined} size={64} />
+          <View style={s.collectionText}><Text numberOfLines={1} style={s.title}>{album.title}</Text><Text numberOfLines={1} style={s.subtitle}>Album · {album.artist}</Text></View>
+        </Pressable>)}
+      </Section> : null}
+      {filter !== "playlist" && !(filter === "album" && library.data.savedAlbums.length && !library.data.catalog.items.length)
+        ? <Section title={filter === "track" ? "Songs" : filter === "album" ? "In your library" : "Artists"}>
         {filter === "track" ? library.data.catalog.items.map((item) => <TrackRow key={item.id} item={item} trailing={<SongOptions item={item} />} />) :
           <View style={s.grid}>{library.data.catalog.items.map((item) => <MusicCard key={item.id} item={item} />)}</View>}
-        {!library.data.catalog.items.length ? <Notice title="Nothing here yet" message="Find music in Search to start listening." /> : null}
-      </Section>}
+        {!library.data.catalog.items.length ? <Notice title="Nothing here yet" message={filter === "album"
+          ? "Tap the heart on any album to save it and import its songs." : "Find music in Search to start listening."} /> : null}
+      </Section> : null}
       {library.data.catalog.total > 100 ? <View style={[screenStyles.shortcuts, { marginTop: 24 }]}>
         <Button label="Previous page" quiet disabled={!start} onPress={() => setStart(Math.max(0, start - 100))} />
         <Button label="Next page" quiet disabled={start + library.data.catalog.items.length >= library.data.catalog.total} onPress={() => setStart(start + 100)} />
