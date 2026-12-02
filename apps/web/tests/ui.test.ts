@@ -4,7 +4,7 @@ import { createElement } from "react";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { jsx } from "react/jsx-runtime";
-import { Button, Checkbox, Input, ProgressBar, Row } from "../src/components/ui/primitives";
+import { Badge, Button, Checkbox, Input, ProgressBar, Row } from "../src/components/ui/primitives";
 import { ConfirmDialog } from "../src/components/ui/confirm-dialog";
 import { getMenuTargetIndex, getTabTargetIndex, Tabs } from "../src/components/ui/interactive";
 import { Shelf } from "../src/components/ui/shelf";
@@ -39,6 +39,12 @@ function renderSearch(element: React.ReactElement) {
     else Reflect.deleteProperty(globalThis, "React");
   }
 }
+
+test("badges center icons with text and space them apart", () => {
+  const html = renderToStaticMarkup(jsx(Badge, { tone: "danger", children: "Disabled" }));
+  assert.match(html, /items-center/);
+  assert.match(html, /gap-1\.5/);
+});
 
 test("search puts library and catalog songs in one compact section with explicit icon actions", () => {
   const html = renderSearch(createElement(SearchResults, searchProps));

@@ -216,7 +216,7 @@ export function Badge({
     danger: "bg-danger/15 text-danger",
   } as const;
   return (
-    <span className={clsx("inline-flex min-h-6 items-center rounded-full px-2.5 text-xs font-semibold", tones[tone], className)}>
+    <span className={clsx("inline-flex min-h-6 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold leading-none [&>svg]:shrink-0", tones[tone], className)}>
       {children}
     </span>
   );
