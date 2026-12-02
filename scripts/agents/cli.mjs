@@ -22,6 +22,7 @@ import {
   resolveOwnership,
   routingPlan,
   splitCard,
+  triage,
   workspaceFor,
 } from "./lib.mjs";
 
@@ -525,17 +526,21 @@ function cmdRoute(args, { json }) {
   if (result.multiDomain) console.log("\nSpans several domains: follow the large-task protocol in AGENTS.md (contracts first, then one sub-task per domain).");
 }
 
-function cmdContext(args, { json }) {
-  if (!args.length) throw new Error('usage: npm run agents -- context "<task description>" [paths...] [--json]');
+/** Public-safe repository context: allowed files and owners only (no ignored, private or symlinked paths). */
+function publicContext() {
   const ctx = loadContext();
-  const allowed = (file) => contextPathAllowed(file)
+  ctx.allowed = (file) => contextPathAllowed(file)
     && !ctx.compiled.ignoreRes.some((re) => re.test(file))
     && !hasSymlink(file);
-  ctx.files = ctx.files.filter(allowed);
+  ctx.files = ctx.files.filter(ctx.allowed);
   ctx.fileSet = new Set(ctx.files);
   ctx.owners = new Map([...ctx.owners].filter(([file]) => ctx.fileSet.has(file)));
-  const safePaths = args.slice(1).map((p) => p.replace(/^\.\//, "").replace(/\/$/, "")).filter(allowed);
-  const plan = routingPlan(ctx.compiled, ctx.owners, [args[0], ...safePaths]);
+  return ctx;
+}
+
+function contextPacket(ctx, request, paths = []) {
+  const safePaths = paths.map((p) => p.replace(/^\.\//, "").replace(/\/$/, "")).filter(ctx.allowed);
+  const plan = routingPlan(ctx.compiled, ctx.owners, [request, ...safePaths]);
   const graph = importGraph(ctx);
   const domains = plan.domains.map((r) => {
     const d = ctx.compiled.domains.find((d) => d.id === r.id);
@@ -546,9 +551,22 @@ function cmdContext(args, { json }) {
       importsFrom: out, importedBy: inn,
       contracts: edges.slice(0, 12), remainingContracts: Math.max(0, edges.length - 12),
       validation: validationFor(ctx, filesOf(ctx, r.id), d.validate),
+      ownedGlobs: d.patterns.map((p) => p.glob),
       mapCommand: `npm run agents -- map ${r.id}`,
     };
   });
+  const readList = plan.read.filter(ctx.allowed);
+  const readBytes = [...new Set([...(ctx.manifest.alwaysRead ?? []), ...readList])].reduce((n, f) => n + (existsSync(abs(f)) ? Buffer.byteLength(read(f)) : 0), 0);
+  return { plan, safePaths, domains, read: readList, readBytes, paths: safePaths.length };
+}
+
+function cmdContext(args, { json }) {
+  if (!args.length) throw new Error('usage: npm run agents -- context "<task description>" [paths...] [--json]');
+  const ctx = publicContext();
+  const allowed = ctx.allowed;
+  const packet = contextPacket(ctx, args[0], args.slice(1));
+  const { plan, safePaths } = packet;
+  const domains = packet.domains.map(({ ownedGlobs, ...d }) => d);
   const changed = changedFiles().filter(allowed);
   const result = {
     alwaysRead: (ctx.manifest.alwaysRead ?? []).filter(allowed),
@@ -652,10 +670,29 @@ function cmdOwner(paths, { json }) {
   for (const [f, d] of Object.entries(out)) console.log(`${f}: ${d === null ? "UNOWNED" : Array.isArray(d) ? `AMBIGUOUS (${d.join(", ")})` : d}`);
 }
 
+// ---------- triage ----------
+
+const TRIAGE_THRESHOLDS = { score: 3, domains: 3, deliverables: 3, readKb: 60, paths: 6 };
+
+function cmdTriage(args, { json }) {
+  if (!args.length) throw new Error('usage: npm run agents -- triage "<request>" [paths...] [--json]');
+  const packet = contextPacket(publicContext(), args[0], args.slice(1));
+  const result = { ...triage(args[0], packet, TRIAGE_THRESHOLDS), domains: packet.domains.map((d) => d.id), readKb: Math.round(packet.readBytes / 1024) };
+  if (json) return console.log(JSON.stringify(result, null, 2));
+  console.log(`${result.decision}  (score ${result.score}, orchestrate at ≥ ${result.threshold})`);
+  for (const r of result.reasons) console.log(`  ${r}`);
+  if (result.breakdown.length) {
+    console.log("\nSuggested child sessions (contract owners first):");
+    for (const b of result.breakdown) console.log(`  ${b.domain.padEnd(18)} ${b.card}${b.dependsOn.length ? `  after ${b.dependsOn.join(", ")}` : ""}`);
+    console.log("\nCoordinate with the orchestrate skill (.github/skills/orchestrate/SKILL.md); see agents/orchestration.md.");
+  } else console.log("\nWork directly in this session; read only the routed cards (`npm run agents -- context`).");
+}
+
 const HELP = `Mint agent domain tooling
 
   npm run agents -- route "<task>" [paths…]   Which domains/cards to read for a task
   npm run agents -- context "<task>" [paths…] Focused Markdown context: guidance, contracts, validation, git summary
+  npm run agents -- triage "<task>" [paths…]  Decide DIRECT vs ORCHESTRATE before starting work
   npm run agents -- affected [--base <ref>]   Domains touched by local changes + focused validation
   npm run agents -- map <domain>              Live file/export/import map for one domain
   npm run agents -- owner <path…>             Owning domain for files
@@ -664,7 +701,7 @@ const HELP = `Mint agent domain tooling
   npm run agents:sync                         Regenerate cards, index, routing table, path instructions
   npm run agents:check [-- --strict]          Validate ownership, freshness, budgets and links (CI)
 
-Add --json to route/context/affected/owner/memory for machine-readable output.
+Add --json to route/context/triage/affected/owner/memory for machine-readable output.
 Context emits metadata only; no file bodies, secrets, ignored paths or private git identity.`;
 
 const [command, ...rest] = process.argv.slice(2);
@@ -695,6 +732,9 @@ try {
       break;
     case "memory":
       cmdMemory(args, { json });
+      break;
+    case "triage":
+      cmdTriage(args, { json });
       break;
     default:
       console.log(HELP);

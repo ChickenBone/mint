@@ -62,7 +62,7 @@ Do not duplicate implementation constants. Point to the owning file. Never inclu
 - Routing reads the manifest, a few kilobytes, instead of the whole handbook. Agents load two always-read guides, one to three cards and their listed guides.
 - `affected` maps changed files to focused test files and workspace scripts, so validation scales with the change rather than the repository. Shared-package changes still typecheck every consumer.
 - The generated dependency lists show the blast radius before an agent edits a contract.
-- `--json` output on `context`, `route`, `affected` and `owner` lets orchestration tooling consume routing without parsing prose.
+- `--json` output on `context`, `route`, `triage`, `affected` and `owner` lets orchestration tooling consume routing without parsing prose. `triage` builds on it to decide when to fan out and to suggest contract-ordered, single-domain child sessions; see [orchestration](orchestration.md).
 
 ## Portable context packets
 

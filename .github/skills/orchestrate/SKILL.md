@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Coordinate work across multiple sessions and repositories by spawning and steering child sessions. Use for multi-repo changes, cross-repo research, stacked dependent PRs, parallel independent workstreams, or forking the current session to explore an alternative.
+description: Coordinate work across multiple sessions and repositories by spawning and steering child sessions. Use when Mint triage says ORCHESTRATE, or for multi-domain/multi-repo changes, backlog or tracker batches, stacked dependent PRs, parallel independent workstreams, cross-repo research, or forking the current session to explore an alternative.
 ---
 
 # Orchestrate — multi-session & multi-repo coordination
@@ -28,6 +28,39 @@ spawning, **announce your plan** (how many sessions, which repos, and what each 
 do); the only reason to skip orchestration is a genuinely trivial single-repo change,
 which you should call out explicitly.
 
+## Mint: triage → split → child sessions → review → integrate
+
+Mint uses the app's native tools: child sessions, background subagents and
+automations. It keeps no custom engine or state files. Templates and rationale
+live in the [orchestration guide](../../../agents/orchestration.md).
+
+1. **Triage (always, cheap):** `npm run agents -- triage "<request>" [paths…]`.
+   DIRECT means work inline and read only the routed cards. ORCHESTRATE means
+   continue here. A continuous debugging trace stays direct even across domains.
+2. **Research:** use background `explore` subagents for quick, bounded,
+   parallel questions. Do not read domain code in the coordinator.
+3. **Split by domain, contract owners first:** use triage's suggested child
+   sessions. Announce the units, their order and their dependencies.
+4. **Start children:** call `create_session` once per domain, with the worker
+   brief template from the guide filled in as `kickoff.prompt`, plus
+   `mode: "autopilot"`, coordinated, `notify_on_idle: "once"` and the default
+   worktree. Stack a consumer on its contract child's branch with
+   `base_branch`. Inside a sub-agent with no session tools, use one `task`
+   worker per brief instead.
+5. **One PR per child; review:** run a code-review agent on each diff, and send
+   fixes back to the same child with `send_session_message`. Never merge, push
+   to main or deploy.
+6. **Integrate:** run `npm run agents -- affected` on the combined result.
+   Report the PRs awaiting human review and any blocked units.
+
+For recurring work, such as a Linear backlog sweep with a claim label and a
+concurrency cap, use a scheduled automation. The guide has the prompt.
+
+Keep worker context small. Use one domain per worker and only the brief's reading
+list; a worker that needs another domain's contract reports back instead of
+editing it. Workers are where you save money: small briefs let them run on
+smaller models, while the coordinator keeps the stronger model for planning and
+review.
 ## Where research happens — match the tool to the scope
 
 Research and context-gathering come **before** the real work. Put each in the right

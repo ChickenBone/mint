@@ -20,6 +20,7 @@ Agents route each task to one or more **domains** first. See the [domain index](
 | [Working at scale](working-at-scale.md) | Routing tasks to domains, decomposing large tasks, adding or splitting domains |
 | [Focused mobile features](mobile-features.md) | Working on a mobile capability or coordinating shared foundation/contracts and future seams |
 | [Mint mobile UX skill](../.github/skills/mint-mobile-ux/SKILL.md) | Native UI tasks: read first, then only relevant pinned Expo/native interaction references; no plugin required |
+| [Orchestration](orchestration.md) | Triage (direct vs orchestrate), Copilot-native child sessions and automations, coordinator/worker/issue templates, Linear sweep example, scaling and safety |
 | [Ignored local memory](local-memory.md) | Explicitly initializing/reusing private domain/task evidence and handoffs; never automatic context |
 | [Portable task tracking](../.github/skills/mint-task-tracking/SKILL.md) | Only when needed: existing harness todo/session SQL first, one tracker, optional ignored fallback; not Mint's music database |
 | [Starter prompt](starter-prompt.md) | Starting a new chat without relying on private conversation history or frozen implementation assumptions |
@@ -39,7 +40,7 @@ the portable entry points.
 | [Expo Native UI](../.github/skills/expo-native-ui/SKILL.md) | A mobile UI task needs platform controls or layout guidance; obey Mint's compatibility override |
 | [Expo Animation](../.github/skills/expo-animation/SKILL.md) | A mobile task specifically changes gestures, animation, press feedback or motion performance; obey Mint's compatibility override |
 | [Mint task tracking](../.github/skills/mint-task-tracking/SKILL.md) | A multi-step task needs progress/dependency tracking; only load when needed and use one authoritative tracker |
-| [Orchestrate](../.github/skills/orchestrate/SKILL.md) | Work spans repos, needs stacked PRs or parallel workstreams, or the user invokes `/orchestrate`; coordinate child sessions instead of working inline |
+| [Orchestrate](../.github/skills/orchestrate/SKILL.md) | Triage says ORCHESTRATE, work spans domains/repos, needs stacked PRs, parallel workstreams or a backlog batch, or the user invokes `/orchestrate`; coordinate child sessions instead of working inline |
 
 ## How to use this guidance
 

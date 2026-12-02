@@ -298,3 +298,69 @@ export function replaceBlock(content, block) {
   if (start === -1 || end === -1 || end < start) throw new Error("Generated markers missing or malformed");
   return content.slice(0, start) + block + content.slice(end + GEN_END.length);
 }
+
+// ---------- triage: direct vs orchestrate ----------
+
+const TRACE_WORDS = /\b(debug|why|investigate|diagnos\w*|trace|root cause|crash|regression|bisect|explain)\b/i;
+
+/** Count independent deliverables: list items, numbered steps, or clauses joined by ";"/" and also ". */
+export function countDeliverables(request) {
+  const items = request.match(/^\s*(?:[-*]|\d+[.)])\s+\S/gm)?.length ?? 0;
+  if (items) return items;
+  return request.split(/;|\band also\b|\bplus\b|\bthen\b/i).map((s) => s.trim()).filter((s) => s.length > 12).length;
+}
+
+/**
+ * Deterministic triage from a context packet. Orchestration pays off when work splits into independent,
+ * domain-sized pieces whose combined reading would bloat one context; small tasks and continuous traces stay direct.
+ */
+export function triage(request, packet, thresholds) {
+  const domains = packet.domains ?? [];
+  const deliverables = countDeliverables(request);
+  const readKb = Math.round((packet.readBytes ?? 0) / 1024);
+  const ids = new Set(domains.map((d) => d.id));
+  const contracts = domains.reduce((n, d) => n + (d.importsFrom ?? []).filter((x) => ids.has(x)).length, 0);
+  const trace = TRACE_WORDS.test(request);
+  const reasons = [];
+  let score = 0;
+  const add = (points, why) => {
+    score += points;
+    reasons.push(`${points > 0 ? "+" : ""}${points} ${why}`);
+  };
+  if (domains.length >= thresholds.domains) add(2, `${domains.length} domains touched`);
+  else if (domains.length === 2) add(1, "2 domains touched");
+  else add(-1, `${domains.length || "no confident"} domain match`);
+  if (deliverables >= thresholds.deliverables) add(2, `${deliverables} separable deliverables`);
+  if (readKb >= thresholds.readKb) add(1, `${readKb} KB of required reading in one session`);
+  if ((packet.paths ?? 0) >= thresholds.paths) add(1, `${packet.paths} explicit paths`);
+  if (trace) add(-2, "single continuous trace (debug/investigate) stays in one context");
+  if (domains.length >= 2 && contracts === 0) add(1, "domains have no import edges between them (parallel-safe)");
+  else if (contracts) reasons.push(`note: ${contracts} contract edge(s) between domains, so land contracts first`);
+  const decision = score >= thresholds.score ? "ORCHESTRATE" : "DIRECT";
+  return {
+    decision,
+    score,
+    threshold: thresholds.score,
+    reasons,
+    breakdown: decision === "ORCHESTRATE" ? orderByContracts(domains).map((d) => ({ domain: d.id, card: d.card, dependsOn: d.dependsOn })) : [],
+  };
+}
+
+/** Contracts first: a selected domain that another selected domain imports from must land before it. */
+export function orderByContracts(domains) {
+  const ids = new Set(domains.map((d) => d.id));
+  const withDeps = domains.map((d) => ({ ...d, dependsOn: (d.importsFrom ?? []).filter((x) => ids.has(x) && x !== d.id) }));
+  const done = new Set();
+  const out = [];
+  while (out.length < withDeps.length) {
+    const pending = withDeps.filter((d) => !done.has(d.id));
+    const ready = pending.filter((d) => d.dependsOn.every((x) => done.has(x)));
+    // Import cycles: break at the domain with the fewest unmet dependencies and keep only already-ordered ones.
+    const next = ready.length ? ready : [pending.reduce((a, b) => (b.dependsOn.filter((x) => !done.has(x)).length < a.dependsOn.filter((x) => !done.has(x)).length ? b : a))];
+    for (const d of next) {
+      out.push({ ...d, dependsOn: d.dependsOn.filter((x) => done.has(x)) });
+      done.add(d.id);
+    }
+  }
+  return out;
+}

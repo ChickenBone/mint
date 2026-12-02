@@ -22,6 +22,7 @@ import {
   routingPlan,
   specificity,
   globToRegExp,
+  triage,
 } from "./lib.mjs";
 
 const manifest = (domains, ignore = []) => compileManifest({ ignore, domains });
@@ -529,4 +530,20 @@ test("replaceBlock swaps only the generated section", () => {
   const doc = `hand\n${GEN_START}\nold\n${GEN_END}\ntail`;
   assert.equal(replaceBlock(doc, `${GEN_START}\nnew\n${GEN_END}`), `hand\n${GEN_START}\nnew\n${GEN_END}\ntail`);
   assert.throws(() => replaceBlock("no markers", "x"), /markers/);
+});
+
+// ---------- triage ----------
+
+const triageThresholds = { score: 3, domains: 3, deliverables: 3, readKb: 60, paths: 6 };
+const domain = (id, importsFrom = []) => ({ id, card: `agents/domains/${id}.md`, importsFrom });
+test("triage keeps small and trace work direct and orchestrates multi-domain, multi-deliverable work", () => {
+  const t = triageThresholds;
+  assert.equal(triage("fix seek bar jitter", { domains: [domain("mobile-player")], readBytes: 20_000 }, t).decision, "DIRECT");
+  const traced = triage("investigate why imports crash", { domains: [domain("library"), domain("acquisition"), domain("platform")], readBytes: 90_000 }, t);
+  assert.equal(traced.decision, "DIRECT");
+  const big = triage("- add share UI\n- add share endpoint\n- add admin counts", { domains: [domain("mobile-albums", ["mobile-contracts"]), domain("mobile-contracts"), domain("web-shell")], readBytes: 90_000 }, t);
+  assert.equal(big.decision, "ORCHESTRATE");
+  assert.deepEqual(big.breakdown.map((b) => b.domain).slice(0, 1), ["mobile-contracts"]);
+  const cyclic = triage("a; b; c", { domains: [domain("x", ["y"]), domain("y", ["x"]), domain("z")] }, t);
+  assert.ok(cyclic.breakdown.every((b, i) => b.dependsOn.every((d) => cyclic.breakdown.slice(0, i).some((p) => p.domain === d))));
 });

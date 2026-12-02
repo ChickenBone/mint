@@ -13,11 +13,12 @@ redesigns or infer native feature parity.
 
 1. Read the always-read guides: [product decisions](agents/product-decisions.md) and [engineering](agents/engineering.md).
 2. **Route.** Pick domains from the table below, or run `npm run agents -- context "<request>" [paths…]` for focused guidance, contract edges and validation (`--json` for tooling). `route` gives a shorter reading list. Read the chosen cards and their guides; skip unrelated code.
-3. **Work within owned files.** Treat other domains' exports, API routes, events and schema as contracts. `npm run agents -- map <domain>` shows exports and cross-domain import edges; `npm run agents -- owner <path>` resolves ownership.
+3. **Triage: direct or orchestrate.** Before working, run `npm run agents -- triage "<request>" [paths…]` (cheap, metadata only). **DIRECT**: do it here, reading only the routed cards. **ORCHESTRATE**: act as coordinator with the [orchestrate skill](.github/skills/orchestrate/SKILL.md): one child session per domain with a small standalone brief, contract owners first; review and integrate, don't implement inline. Small tasks and continuous debugging traces stay direct; details in [orchestration](agents/orchestration.md).
+4. **Work within owned files.** Treat other domains' exports, API routes, events and schema as contracts. `npm run agents -- map <domain>` shows exports and cross-domain import edges; `npm run agents -- owner <path>` resolves ownership.
    Mobile capabilities live in focused `src/features/*` folders; share components through foundation, not another feature. See [mobile seams](agents/mobile-features.md) for active owners and future areas.
    For native UI work, read [Mint mobile UX](.github/skills/mint-mobile-ux/SKILL.md) first, then only relevant references; repo-local skills need no installed plugin. Preserve accessible action/gesture equivalents and measure native performance rather than claiming FPS from exports.
-4. **Validate narrowly.** `npm run agents -- affected` lists the domains your changes touch and their focused typecheck/lint/test commands. Escalate to root scripts when a shared contract changes.
-5. **Keep the map current.** After adding, moving, renaming or deleting files, or changing a domain's scope or invariants, update [`agents/domains.json`](agents/domains.json) or the card's hand-written section and run `npm run agents:sync`. CI runs `npm run agents:check`.
+5. **Validate narrowly.** `npm run agents -- affected` lists the domains your changes touch and their focused typecheck/lint/test commands. Escalate to root scripts when a shared contract changes.
+6. **Keep the map current.** After adding, moving, renaming or deleting files, or changing a domain's scope or invariants, update [`agents/domains.json`](agents/domains.json) or the card's hand-written section and run `npm run agents:sync`. CI runs `npm run agents:check`.
 
 Use one authoritative task tracker: prefer existing harness todo/session SQL
 capabilities, not Mint's application database. If needed, read
@@ -80,7 +81,7 @@ See [working at scale](agents/working-at-scale.md) for adding or splitting domai
 | [`deploy`](agents/domains/deploy.md) | Docker images, Compose stacks, deploy scripts, CI/release workflows, env examples and self-hosting docs |
 | [`catalog`](agents/domains/catalog.md) | Standalone metadata aggregation, recording reconciliation, popularity graph, search and optional authenticated metadata bridge |
 | [`library-auditor`](agents/domains/library-auditor.md) | Read-only metadata manifest audits for duplicates, identifier conflicts and tag gaps with optional catalog matching |
-| [`agent-tooling`](agents/domains/agent-tooling.md) | Domain manifest/cards, generated path instructions, bounded context tooling and opt-in ignored task memory |
+| [`agent-tooling`](agents/domains/agent-tooling.md) | Domain manifest/cards, generated path instructions, bounded context tooling, task orchestration and opt-in ignored task memory |
 | [`handbook`](agents/domains/handbook.md) | README, product/design decisions, curated engineering/topic guides, UX docs and screenshots |
 
 <!-- agents:generated:end -->
