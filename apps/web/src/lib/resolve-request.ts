@@ -1,12 +1,11 @@
 import "server-only";
-import { z } from "zod";
 import { getDb, schema } from "@mint/core/db";
 import { getMatchingDecision } from "@mint/core/matching-db";
 import { MusicError } from "@mint/core/music";
-import { sameRecordingVersion } from "@mint/core/matching";
 import { youtubeScrapingAuthorized } from "@mint/core/youtube-scrape";
+import type { CatalogRequestOptions } from "@mint/core/catalog-client";
 import { and, eq, sql } from "drizzle-orm";
-import { youtubeSource } from "./music-requests";
+import { catalogRecordingMetadata, youtubeSource } from "./music-requests";
 import { identityFromVideo, matchMissingRequest, normalizeMatchText, requestAudioCandidates, requestMatchMessage, videoMatchesRequest, type CatalogRecording, type CatalogVideo, type RequestChoice } from "./request-match";
 import { linkedYouTubeVideo, searchLinkedYouTube } from "./youtube-search";
 
@@ -18,68 +17,17 @@ export class NeedsVideoError extends MusicError {
   }
 }
 
-const quoted = (value: string) => `"${value.replace(/["\\]/g, " ").slice(0, 200)}"`;
-const escaped = (value: string) => value.replace(/(["\\+\-!(){}[\]^~*?:/]|&&|\|\|)/g, "\\$1");
-
-async function readBoundedJson(response: Response) {
-  const reader = response.body?.getReader();
-  if (!reader) throw new MusicError("The recording catalog returned an empty response.", 503);
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > 1_000_000) {
-        await reader.cancel();
-        throw new MusicError("The recording catalog response was too large.", 503);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-}
-
-async function catalogRecordings(query: string, fetcher: typeof fetch, signal?: AbortSignal): Promise<CatalogRecording[]> {
-  signal?.throwIfAborted();
-  const url = new URL("https://musicbrainz.org/ws/2/recording");
-  url.search = new URLSearchParams({ query, fmt: "json", limit: "25" }).toString();
-  const response = await fetcher(url, {
-    headers: { "user-agent": process.env.MUSICBRAINZ_USER_AGENT ?? "Mint/3.5 ( https://github.com/ChickenBone/mint )", accept: "application/json" },
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
-  });
-  if (!response.ok) throw new MusicError(response.status === 429 || response.status === 503 ? "MusicBrainz is busy. Wait a few seconds and search again." : "The recording catalog could not be reached. Try again.", 503);
-  const body = await readBoundedJson(response);
-  const raw = z.object({ recordings: z.array(z.object({
-    id: z.uuid(), title: z.string(), length: z.number().nullish(), video: z.boolean().optional(), disambiguation: z.string().optional(),
-    "artist-credit": z.array(z.object({ name: z.string() })).optional(),
-    releases: z.array(z.object({ title: z.string() })).optional(),
-  })).max(25) }).parse(body);
-  return raw.recordings.flatMap((item) => {
-    if (item.video === true || !sameRecordingVersion(item.title, `${item.title} ${item.disambiguation ?? ""}`)) return [];
-    const artist = item["artist-credit"]?.map((credit) => credit.name).join(" / ") ?? "";
-    if (!item.title.trim() || !artist.trim()) return [];
-    return [{
-      id: item.id,
-      title: item.title,
-      artist,
-      album: item.releases?.[0]?.title ?? null,
-      durationSec: item.length ? Math.round(item.length / 1000) : null,
-    }];
-  });
-}
-
-async function addIdentifiedRecordings(recordings: CatalogRecording[], videos: CatalogVideo[] | null, fetcher: typeof fetch, signal?: AbortSignal) {
+async function addIdentifiedRecordings(recordings: CatalogRecording[], videos: CatalogVideo[] | null,
+  options: { signal?: AbortSignal; catalog: CatalogRequestOptions }) {
   const seen = new Set(recordings.map((item) => item.id));
   let failure: unknown = null;
   for (const video of (videos ?? []).slice(0, 3)) {
     const identity = identityFromVideo(video);
     if (!identity) continue;
     try {
-      for (const item of await catalogRecordings(`recording:${quoted(identity.title)} AND artist:${quoted(identity.artist)}`, fetcher, signal)) {
+      const found = await catalogRecordingMetadata(`${identity.title} ${identity.artist}`, options);
+      if (!found) throw new MusicError("The search catalog is unavailable. Try again.", 503);
+      for (const item of found) {
         if (seen.has(item.id)) continue;
         seen.add(item.id);
         recordings.push(item);
@@ -178,16 +126,20 @@ export async function resolveAndRequest(userId: string, query: string, youtubeUr
   allowUnmatchedUrl?: boolean;
   durationSec?: number | null;
   existingTrackId?: string;
+  catalog?: CatalogRequestOptions;
 }) {
   const pinnedId = youtubeSource(youtubeUrl);
   const signal = youtubeScrapingAuthorized() ? AbortSignal.timeout(35_000) : undefined;
+  const catalog = { ...options?.catalog, fetcher: options?.catalog?.fetcher ?? fetcher };
   let recordings: CatalogRecording[] = [];
   let catalogError: unknown = null;
   try {
-    recordings = await catalogRecordings(escaped(query), fetcher, signal);
+    const found = await catalogRecordingMetadata(query, { signal, catalog });
+    if (!found) throw new MusicError("The search catalog is unavailable or not configured. Try again.", 503);
+    recordings = found;
   } catch (error) {
     catalogError = error instanceof MusicError ? error : new MusicError("The recording catalog is temporarily unavailable. Try again.", 503);
-    console.warn("Recording catalog unavailable; checking independent audio evidence");
+    console.warn("Search catalog unavailable; checking independent audio evidence");
   }
   let videos: Awaited<ReturnType<typeof searchLinkedYouTube>>;
   if (pinnedId) {
@@ -198,7 +150,7 @@ export async function resolveAndRequest(userId: string, query: string, youtubeUr
     videos = [pinned];
   } else videos = await searchLinkedYouTube(userId, query, (candidates) => requestAudioCandidates(query, recordings, candidates, options?.durationSec ?? null), signal);
   if (!catalogError || videos?.length || pinnedId) {
-    const identified = await addIdentifiedRecordings(recordings, videos, fetcher, signal);
+    const identified = await addIdentifiedRecordings(recordings, videos, { signal, catalog });
     recordings = identified.recordings;
     if (identified.failure) catalogError ??= identified.failure instanceof MusicError ? identified.failure
       : new MusicError("The recording catalog is temporarily unavailable. Try again.", 503);

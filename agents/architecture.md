@@ -67,7 +67,7 @@ this is not permission to cache mutations or arbitrary POST requests.
 | Implemented read | Fresh / maximum retention |
 | --- | --- |
 | LRCLIB get/by-ID and Lyrics.ovh; LRCLIB search | 24 hours / 7 days; search 1 hour / 1 day |
-| MusicBrainz web recording and worker recording/artist/release-group searches | 1 hour / 1 day |
+| MusicBrainz worker recording/artist/release-group searches | 1 hour / 1 day |
 | MusicBrainz entities, Wikidata, Wikipedia summaries and ListenBrainz popularity/related metadata | 24 hours / 7 days |
 | Approved Cover Art Archive resolution/images and YouTube thumbnails | 24 hours / 7 days |
 | Direct chart feeds; configured chart-source proxy | 1 hour / 7 days; proxy 60 seconds / 7 days with embedded ranking age checked |

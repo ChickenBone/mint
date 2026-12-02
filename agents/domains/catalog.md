@@ -77,7 +77,8 @@
 - `/data` reads only allowlisted catalog tables/the configured Qdrant collection.
   Retain bounded keyset/scroll paging, independent errors and raw JSON precision.
   No arbitrary SQL, database writes or connection disclosure.
-- `/v1/demand`: token-gated, anonymous, priority-only hints.
+- `/v1/demand`: anonymous, token-gated hints. Recording imports retain an hourly
+  success cache, leases and retry backoff.
 
 ## Validation
 

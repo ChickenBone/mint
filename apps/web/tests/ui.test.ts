@@ -65,6 +65,39 @@ test("search type filters hide unrelated result sections", () => {
   }
 });
 
+test("catalog-only songs use normal explicit import actions without a metadata-only label", () => {
+  const song = { ...searchSong, id: "deezer:song:1", key: "deezer:song:1", source: "deezer", title: "Hotline Bling", artist: "Drake", album: "Views" };
+  const songHtml = renderSearch(createElement(SearchResults, {
+    ...searchProps, groups: [], recordings: [], catalogSongs: [song, { ...song, key: "ytmusic:song:1", source: "ytmusic" }],
+    filter: "Songs",
+  }));
+  assert.equal((songHtml.match(/<p class="truncate font-semibold">Hotline Bling<\/p>/g) ?? []).length, 1);
+  assert.match(songHtml, /Like and add: Hotline Bling by Drake/);
+  assert.match(songHtml, /Song options: Hotline Bling/);
+  assert.doesNotMatch(songHtml, /Catalog metadata|not yet requestable|aria-label="Play Hotline/);
+  const queued = renderSearch(createElement(SearchResults, {
+    ...searchProps, groups: [], recordings: [], catalogSongs: [song],
+    requests: { [song.id]: { trackId: "pending", stage: "matching", progress: 0, error: null } },
+  }));
+  assert.match(queued, /aria-label="Adding Hotline Bling"/);
+  assert.doesNotMatch(queued, /Like and add:/);
+
+  const album = { id: albumPlayerId("Drake", "ICEMAN"), title: "ICEMAN", artist: "Drake" };
+  const albumHtml = renderSearch(createElement(SearchResults, {
+    ...searchProps, groups: [], recordings: [], catalogAlbums: [album, { ...album, id: "duplicate" }],
+    filter: "All", query: "ICEMAN",
+  }));
+  assert.equal((albumHtml.match(/ICEMAN/g) ?? []).length, 1);
+  assert.match(albumHtml, /aria-label="Top result"/);
+  assert.doesNotMatch(albumHtml, /aria-label="Albums"/);
+});
+
+test("top search results are not repeated in their result sections", () => {
+  const html = renderSearch(createElement(SearchResults, { ...searchProps, filter: "All" }));
+  assert.equal((html.match(/Quiet Orbit/g) ?? []).length, 1);
+  assert.match(html, /aria-label="Top result"/);
+});
+
 test("linked search recordings retain version and duration conflicts but collapse incomplete metadata", () => {
   const linked = { ...searchSong, title: searchTrack.title, album: null, durationSec: null,
     existing: { id: searchTrack.id, recordingId: searchSong.id, stage: "ready" as const, error: null, detail: null, playable: true } };

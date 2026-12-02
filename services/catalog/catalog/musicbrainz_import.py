@@ -109,6 +109,13 @@ def parse(kind, row):
         if len(genres) > 20:
             extra["all_genres"] = genres
         if item.kind == "song":
+            disambiguation = original.get("disambiguation")
+            if disambiguation is not None:
+                extra["disambiguation"] = text(disambiguation, 1000)
+            if "video" in original:
+                if type(original["video"]) is not bool:
+                    raise ValueError("Invalid MusicBrainz recording video flag")
+                extra["video"] = original["video"]
             duration = original.get("length")
             if duration is not None:
                 if type(duration) is not int or not 0 <= duration <= 86400000:
@@ -131,6 +138,21 @@ def parse(kind, row):
                             text(url, 2048),
                         )
                     )
+        elif item.kind == "album":
+            primary_type = original.get("primary-type")
+            if primary_type is not None:
+                extra["primary_type"] = text(primary_type, 100)
+            secondary_types = original.get("secondary-types", [])
+            if not isinstance(secondary_types, list) or len(secondary_types) > 100:
+                raise ValueError("Invalid MusicBrainz release-group secondary types")
+            extra["secondary_types"] = [text(kind, 100) for kind in secondary_types]
+        elif item.kind == "artist":
+            aliases = original.get("aliases", [])
+            if not isinstance(aliases, list) or len(aliases) > 10000:
+                raise ValueError("Invalid MusicBrainz artist aliases")
+            names = list(dict.fromkeys(text(alias["name"], 1000) for alias in aliases if isinstance(alias, dict) and alias.get("name")))
+            extra["aliases"] = names[:100]
+            extra["aliases_truncated"] = len(names) > 100
         annotations.append(
             (
                 item.key,

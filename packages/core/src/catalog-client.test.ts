@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { catalogOrigin, catalogTextMatches, createCatalogDemandQueue, foldCatalogText, lookupCatalogEntity, searchCatalog,
-  type CatalogRequestOptions } from "./catalog-client";
+  requestCatalogRecordingMetadata, type CatalogRequestOptions } from "./catalog-client";
 
 const ORIGIN = "http://catalog.test:8080";
 const MBID = "5fd10149-6c3b-41b3-a3ae-a6b89fa5eebc";
@@ -36,6 +36,28 @@ const setup = (...replies: Reply[]) => {
 };
 const dependencyDown = () => Response.json({ detail: "Catalog search dependency unavailable; lexical mode can be requested explicitly" },
   { status: 503, headers: { "retry-after": "5" } });
+
+test("recording enrichment is authenticated catalog demand, with retry-after and fail-closed configuration", async () => {
+  const token = "fixture-demand-token-at-least-32-characters";
+  const options = { env: { ...env, CATALOG_DEMAND_TOKEN: token }, log: () => undefined };
+  let calls = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    calls++;
+    assert.equal(String(input), `${ORIGIN}/v1/demand`);
+    assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${token}`);
+    assert.deepEqual(JSON.parse(String(init?.body)), { signals: [{ type: "recording", title: "First Light", artist: "Mint Fixture" }] });
+    return Response.json({ queued: 1 });
+  };
+  assert.deepEqual(await requestCatalogRecordingMetadata("First Light", "Mint Fixture", { ...options, fetcher }), { status: "ok", queued: 1 });
+  assert.deepEqual(await requestCatalogRecordingMetadata("First Light", "Mint Fixture", { env, fetcher }), { status: "not_configured" });
+  assert.equal(calls, 1);
+  assert.deepEqual(await requestCatalogRecordingMetadata("First Light", "Mint Fixture", {
+    ...options, fetcher: async () => new Response(null, { status: 429, headers: { "retry-after": "45" } }),
+  }), { status: "unavailable", reason: "busy", retryAfterSeconds: 45 });
+  assert.deepEqual(await requestCatalogRecordingMetadata("First Light", "Mint Fixture", {
+    ...options, fetcher: async () => Response.json({ queued: "not-a-number" }),
+  }), { status: "unavailable", reason: "invalid-response", retryAfterSeconds: null });
+});
 
 test("only an HTTP(S) origin without credentials, path, query or fragment is accepted", () => {
   assert.equal(catalogOrigin("http://catalog-search:8080").origin, "http://catalog-search:8080");
@@ -220,7 +242,7 @@ test("entity lookup encodes the key, reports duration only when valid, and disti
     { source: key, target: "musicbrainz:global:album:x", relation: "album" },
     { source: "musicbrainz:global:album:y", target: key, relation: "album" },
     { source: key, relation: "album" },
-  ], signals: [], links: [], annotations: { duration_ms: 213_456 } }));
+  ], signals: [], links: [], annotations: { duration_ms: 213_456, disambiguation: "2011 remaster", video: false } }));
   const result = await lookupCatalogEntity(key, found.options);
   const { url } = found.calls[0]!;
   assert.equal(url.origin, ORIGIN);
@@ -230,6 +252,7 @@ test("entity lookup encodes the key, reports duration only when valid, and disti
   if (result.status === "ok") {
     assert.equal(result.durationSec, 213);
     assert.equal(result.entity.musicBrainzRecordingId, MBID);
+    assert.deepEqual(result.musicBrainz, { disambiguation: "2011 remaster", video: false });
     assert.deepEqual(result.artistKeys, ["musicbrainz:global:artist:a", "musicbrainz:global:artist:b"], "outgoing, unique and sorted");
     assert.deepEqual(result.albumKeys, ["musicbrainz:global:album:x"], "incoming and malformed edges are ignored");
     assert.deepEqual(result.songKeys, [], "only albums list linked songs");
@@ -246,6 +269,15 @@ test("entity lookup encodes the key, reports duration only when valid, and disti
     const lookup = await lookupCatalogEntity(key, setup(() => Response.json({ entity: row(), annotations })).options);
     assert.equal(lookup.status === "ok" ? lookup.durationSec : "x", null, JSON.stringify(annotations));
   }
+  assert.equal((await lookupCatalogEntity(key, setup(() => Response.json({
+    entity: row(), annotations: { video: "false" },
+  })).options)).status, "unavailable", "malformed identity annotations fail closed");
+  const artistKey = "musicbrainz:global:artist:00000000-0000-4000-8000-000000000001";
+  const artist = await lookupCatalogEntity(artistKey, setup(() => Response.json({
+    entity: row({ key: artistKey, kind: "artist", provider_id: "00000000-0000-4000-8000-000000000001", title: "Mint Fixture" }),
+    annotations: { aliases: ["Mint"] },
+  })).options);
+  assert.deepEqual(artist.status === "ok" ? artist.musicBrainz : null, { aliases: ["Mint"] });
   assert.deepEqual(await lookupCatalogEntity(key, setup(() => Response.json({ detail: "Entity not found" }, { status: 404 })).options), { status: "not_found" });
   assert.equal((await lookupCatalogEntity(key, setup(() => new Response("x", { status: 503 })).options)).status, "unavailable");
   assert.equal((await lookupCatalogEntity(key, setup(() => Response.json({ entity: { key: "x" } })).options) as { reason?: string }).reason, "invalid-response");

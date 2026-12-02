@@ -1,20 +1,84 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { matchRecording as cachedMatchRecording, musicBrainzJson as cachedMusicBrainzJson } from "./services/musicbrainz";
-const matchRecording: typeof cachedMatchRecording = (query) => cachedMatchRecording(query, null);
+const matchRecording: typeof cachedMatchRecording = (query) => cachedMatchRecording(query, { env: { MINT_CATALOG_URL: "http://catalog.fixture" } });
 const musicBrainzJson: typeof cachedMusicBrainzJson = (url, query, options) => cachedMusicBrainzJson(url, query, { ...options, cache: null });
 import { importedFile } from "./services/lidarr";
 
-test("an explicit MusicBrainz recording is looked up by identity and cannot be replaced by a fuzzy result", async (t) => {
+type FixtureRecording = {
+  id: string;
+  title: string;
+  length?: number | null;
+  video?: boolean;
+  disambiguation?: string;
+  "artist-credit"?: Array<{ name: string; artist?: { id: string; name: string; aliases?: Array<{ name: string }> } }>;
+  releases?: Array<{ title: string; "release-group"?: { id: string; "primary-type"?: string; "secondary-types"?: string[] } }>;
+};
+const entityKey = (kind: "song" | "artist" | "album", id: string) => `musicbrainz:global:${kind}:${id}`;
+function catalogReplies(recordings: FixtureRecording[]) {
+  const rows: Record<string, unknown>[] = [], details = new Map<string, { entity: Record<string, unknown>; annotations: Record<string, unknown>; edges: unknown[] }>();
+  for (const recording of recordings) {
+    const songKey = entityKey("song", recording.id);
+    const credits = recording["artist-credit"] ?? [];
+    const albumGroups = recording.releases ?? [];
+    const song = {
+      key: songKey, source: "musicbrainz", origin: "musicbrainz", country: "global", kind: "song",
+      provider_id: recording.id, title: recording.title, artist: credits.map((credit) => credit.name).join(" and "),
+      album: "", genres: [], url: null, popularity: null, observed_at: null, updated_at: null,
+    };
+    rows.push(song);
+    const edges: unknown[] = [];
+    for (const credit of credits) {
+      if (!credit.artist) continue;
+      const key = entityKey("artist", credit.artist.id);
+      edges.push({ source: songKey, target: key, relation: "artist" });
+      details.set(key, { entity: {
+        key, source: "musicbrainz", origin: "musicbrainz", country: "global", kind: "artist",
+        provider_id: credit.artist.id, title: credit.artist.name, artist: credit.artist.name, album: "",
+        genres: [], url: null, popularity: null, observed_at: null, updated_at: null,
+      }, annotations: { aliases: credit.artist.aliases?.map((alias) => alias.name) ?? [] }, edges: [] });
+    }
+    for (const release of albumGroups) {
+      const group = release["release-group"];
+      if (!group) continue;
+      const key = entityKey("album", group.id);
+      edges.push({ source: songKey, target: key, relation: "album" });
+      details.set(key, { entity: {
+        key, source: "musicbrainz", origin: "musicbrainz", country: "global", kind: "album",
+        provider_id: group.id, title: release.title, artist: song.artist, album: "",
+        genres: [], url: null, popularity: null, observed_at: null, updated_at: null,
+      }, annotations: {
+        primary_type: group["primary-type"], secondary_types: group["secondary-types"],
+      }, edges: [] });
+    }
+    details.set(songKey, {
+      entity: song,
+      annotations: {
+        duration_ms: recording.length, video: recording.video, disambiguation: recording.disambiguation,
+      },
+      edges,
+    });
+  }
+  return async (input: string | URL | Request, _init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    assert.equal(url.origin, "http://catalog.fixture", "acquisition matching must never query MusicBrainz directly");
+    if (url.pathname === "/v1/search") return Response.json({ mode: "hybrid", results: rows });
+    const key = decodeURIComponent(url.pathname.slice("/v1/entities/".length));
+    const detail = details.get(key);
+    return detail ? Response.json(detail) : new Response(null, { status: 404 });
+  };
+}
+
+test("an explicit catalog recording is looked up by identity and cannot be replaced by a fuzzy result", async (t) => {
   const id = "b00b6c22-98cd-4ce0-84bb-d8dd07146b45";
+  const artistId = "00000000-0000-4000-8000-000000000011";
+  const albumId = "00000000-0000-4000-8000-000000000021";
   let title = "Distant Window", duration = 180000;
-  t.mock.method(globalThis, "fetch", async (input: string) => {
-    const url = new URL(input);
-    assert.equal(url.pathname, `/ws/2/recording/${id}`);
-    assert.equal(url.searchParams.get("inc"), "artists+releases+release-groups+media");
-    return Response.json({ id, title, length: duration, "artist-credit": [{ name: "The Paper Moons", artist: { id: "artist", name: "The Paper Moons" } }],
-      releases: [{ id: "release", title: "Night Letters", status: "Official", "release-group": { id: "group", "primary-type": "Album" } }] });
-  });
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) =>
+    catalogReplies([{
+      id, title, length: duration, "artist-credit": [{ name: "The Paper Moons", artist: { id: artistId, name: "The Paper Moons" } }],
+      releases: [{ title: "Night Letters", "release-group": { id: albumId, "primary-type": "Album" } }],
+    }])(input, init));
   const query = { mbRecordingId: id, title, artist: "The Paper Moons", album: "Night Letters", durationSec: 180 };
   const matched = await matchRecording(query);
   assert.equal(matched?.recordingId, id);
@@ -24,14 +88,13 @@ test("an explicit MusicBrainz recording is looked up by identity and cannot be r
   title = query.title; duration = 184000;
   assert.equal(await matchRecording(query), null);
 });
-test("only one identified recording can supply a missing expected duration", async (t) => {
-  const recording = { id: "fixture-recording", title: "First Light", score: 100, length: 181200,
-    "artist-credit": [{ name: "Mint Fixture", artist: { id: "fixture-artist", name: "Mint Fixture" } }],
-    releases: [{ id: "fixture-release", title: "Fixtures", "release-group": { id: "fixture-group", "primary-type": "Album" } }] };
+test("only one identified catalog recording can supply a missing expected duration", async (t) => {
+  const recording = { id: "00000000-0000-4000-8000-000000000001", title: "First Light", length: 181200,
+    "artist-credit": [{ name: "Mint Fixture", artist: { id: "00000000-0000-4000-8000-000000000011", name: "Mint Fixture" } }],
+    releases: [{ title: "Fixtures", "release-group": { id: "00000000-0000-4000-8000-000000000021", "primary-type": "Album" } }] };
   let duplicate = false;
-  t.mock.method(globalThis, "fetch", async () => Response.json({
-    recordings: duplicate ? [recording, { ...recording, id: "different-edition" }] : [recording],
-  }));
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) =>
+    catalogReplies(duplicate ? [recording, { ...recording, id: "00000000-0000-4000-8000-000000000002" }] : [recording])(input, init));
   const wanted = { title: "First Light", artist: "Mint Fixture", durationSec: null };
   assert.equal((await matchRecording(wanted))?.durationSec, 181);
   assert.equal((await matchRecording(wanted))?.ambiguous, false);
@@ -39,55 +102,50 @@ test("only one identified recording can supply a missing expected duration", asy
   assert.equal((await matchRecording(wanted))?.durationSec, null);
   assert.equal((await matchRecording(wanted))?.ambiguous, true, "equal lengths do not prove a unique recording ID");
 });
-test("official non-video durations include exact compilation recordings, not bootlegs, alternate versions or different identities", async (t) => {
-  const base = { id: "fixture-single", title: "First Light", score: 100, length: 267000,
-    "artist-credit": [{ name: "Mint Fixture", artist: { id: "fixture-artist", name: "Mint Fixture" } }],
-    releases: [{ id: "fixture-release", title: "Fixtures", status: "Official",
-      "release-group": { id: "fixture-group", "primary-type": "Album", "secondary-types": [] as string[] } }] };
-  t.mock.method(globalThis, "fetch", async () => Response.json({ recordings: [
-    base, { ...base, id: "fixture-album", length: 229040 }, { ...base, id: "same-length" },
-    { ...base, id: "bootleg", length: 271000, releases: [{ ...base.releases[0], status: "Bootleg" }] },
-    { ...base, id: "compilation", length: 274000, releases: [{ ...base.releases[0],
-      "release-group": { ...base.releases[0]!["release-group"], "secondary-types": ["Compilation"] } }] },
-    { ...base, id: "no-release", length: 268500, releases: [] },
-    { ...base, id: "other-song", title: "Other Song", length: 300000 },
-    { ...base, id: "live-version", title: "First Light (Live)", length: 301000 },
-    { ...base, id: "other-artist", length: 302000, "artist-credit": [{ name: "Other Artist" }] },
-    { ...base, id: "missing-length", length: null },
-    { ...base, id: "official-video", video: true, length: 244000 },
-    { ...base, id: "remix-release", length: 305000, releases: [{ ...base.releases[0],
-      "release-group": { ...base.releases[0]!["release-group"], "secondary-types": ["Remix"] } }] },
-    { ...base, id: "hidden-live", disambiguation: "live at the fixture hall", length: 306000 },
-    { ...base, id: "hidden-cover", disambiguation: "cover", length: 307000 },
-    { ...base, id: "hidden-remaster", disambiguation: "remastered", length: 308000 },
-  ] }));
+test("ambiguous catalog recording IDs never supply guessed lengths, and mismatched versions are excluded", async (t) => {
+  const base = { title: "First Light", length: 267000,
+    "artist-credit": [{ name: "Mint Fixture", artist: { id: "00000000-0000-4000-8000-000000000011", name: "Mint Fixture" } }],
+    releases: [{ title: "Fixtures", "release-group": { id: "00000000-0000-4000-8000-000000000021", "primary-type": "Album" } }] };
+  t.mock.method(globalThis, "fetch", catalogReplies([
+    { ...base, id: "00000000-0000-4000-8000-000000000001" },
+    { ...base, id: "00000000-0000-4000-8000-000000000002", length: 229040 },
+    { ...base, id: "00000000-0000-4000-8000-000000000003", length: 274000,
+      releases: [{ title: "Fixture Comp", "release-group": { id: "00000000-0000-4000-8000-000000000022",
+        "primary-type": "Album", "secondary-types": ["Compilation"] } }] },
+    { ...base, id: "00000000-0000-4000-8000-000000000004", video: true, length: 244000 },
+    { ...base, id: "00000000-0000-4000-8000-000000000005", disambiguation: "live at the fixture hall", length: 306000 },
+    { ...base, id: "00000000-0000-4000-8000-000000000006", disambiguation: "cover", length: 307000 },
+    { ...base, id: "00000000-0000-4000-8000-000000000007", disambiguation: "remastered", length: 308000 },
+  ]));
   const match = await matchRecording({ title: "First Light", artist: "Mint Fixture", durationSec: null });
   assert.equal(match?.durationSec, null, "multiple recording IDs still cannot supply a unique duration");
-  assert.deepEqual(match?.officialDurationsSec, [267, 229, 274]);
+  assert.deepEqual(match?.officialDurationsSec, []);
 });
 test("catalog credits preserve whole band names and accept known credit aliases and featured artists", async (t) => {
   let title = "First Light", artist = "Mint Fixture", second: string | null = "Amber Example", video = false;
-  t.mock.method(globalThis, "fetch", async () => Response.json({ recordings: [{
-    id: "fixture", title: "First Light", score: 100, video, length: 181000,
+  const recording = () => ({
+    id: "00000000-0000-4000-8000-000000000001", title, length: 181000, video,
     "artist-credit": [
-      { name: artist, artist: { id: "artist", name: artist, aliases: [{ name: "Mint" }] } },
-      ...(second ? [{ name: second, artist: { id: "guest", name: second } }] : []),
+      { name: artist, artist: { id: "00000000-0000-4000-8000-000000000011", name: artist, aliases: [{ name: "Mint" }] } },
+      ...(second ? [{ name: second, artist: { id: "00000000-0000-4000-8000-000000000012", name: second } }] : []),
     ],
-    releases: [{ id: "release", title: "Fixture", status: "Official", "release-group": { id: "group", "primary-type": "Album" } }],
-  }] }));
+    releases: [{ title: "Fixture", "release-group": { id: "00000000-0000-4000-8000-000000000021", "primary-type": "Album" } }],
+  });
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) =>
+    catalogReplies([recording()])(input, init));
   for (const credit of ["Mint Fixture and Amber Example", "Mint Fixture / Amber Example", "Mint Fixture featuring Amber Example"]) {
-    assert.deepEqual((await matchRecording({ title, artist: credit }))?.officialDurationsSec, [181]);
+    assert.equal((await matchRecording({ title, artist: credit }))?.durationSec, 181, credit);
   }
   title = "First Light feat. Amber Example";
-  assert.deepEqual((await matchRecording({ title, artist: "Mint Fixture" }))?.officialDurationsSec, [181]);
+  assert.equal((await matchRecording({ title, artist: "Mint Fixture" }))?.durationSec, 181);
   title = "First Light";
   assert.equal(await matchRecording({ title, artist: "Mint Fixture and Wrong Guest" }), null);
   second = null; artist = "Florence and the Machine";
-  assert.deepEqual((await matchRecording({ title, artist }))?.officialDurationsSec, [181]);
+  assert.equal((await matchRecording({ title, artist }))?.durationSec, 181);
   artist = "Earth, Wind & Fire";
-  assert.deepEqual((await matchRecording({ title, artist }))?.officialDurationsSec, [181]);
+  assert.equal((await matchRecording({ title, artist }))?.durationSec, 181);
   artist = "Mint Fixture";
-  assert.deepEqual((await matchRecording({ title, artist: "Mint" }))?.officialDurationsSec, [181]);
+  assert.equal((await matchRecording({ title, artist: "Mint" }))?.durationSec, 181);
   video = true;
   assert.equal(await matchRecording({ title, artist }), null, "an Official release never makes video:true clean-audio evidence");
 });

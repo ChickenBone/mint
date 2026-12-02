@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const source = readFileSync(new URL("../../docker-compose.nas.yml", import.meta.url), "utf8");
@@ -54,6 +55,19 @@ test("authorized YouTube metadata matching is opt-in and reaches web and pipelin
     assert.equal(services.worker.environment.YOUTUBE_SCRAPE_AUTHORIZED, expected);
     assert.equal(services.hub.environment.YOUTUBE_SCRAPE_AUTHORIZED, undefined);
   }
+});
+
+test("catalog import enrichment shares its demand secret only with web and acquisition worker", () => {
+  const token = "fixture-demand-token-at-least-32-characters";
+  const rootFile = (name) => fileURLToPath(new URL(`../../${name}`, import.meta.url));
+  const { services } = JSON.parse(execFileSync(docker, [
+    "compose", "--project-name", "mint-test", "--env-file", rootFile(".env.example"),
+    "-f", rootFile("docker-compose.yml"), "-f", rootFile("docker-compose.catalog.yml"), "config", "--format", "json",
+  ], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CATALOG_DEMAND_TOKEN: token } }));
+  assert.equal(services.web.environment.CATALOG_DEMAND_TOKEN, token);
+  assert.equal(services.worker.environment.CATALOG_DEMAND_TOKEN, token);
+  assert.equal(services.hub.environment.CATALOG_DEMAND_TOKEN, undefined);
+  assert.ok("mint-catalog-link" in services.worker.networks);
 });
 
 test("Docker release ignores only mobile-only branch pushes, preserving shared and mixed changes", () => {

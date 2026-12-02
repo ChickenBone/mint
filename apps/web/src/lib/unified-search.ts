@@ -1,7 +1,34 @@
 import { normalizeSearchText, uniqueRecordingResults } from "@mint/client";
+import type { CatalogCollectionAlbum, CatalogSearchSong } from "./music-requests";
 import type { PlayerItem } from "./player-protocol";
 
 export { uniqueRecordingResults as uniqueExternalResults };
+
+function catalogIdentity(title: string, artist: string, album = "") {
+  return `${normalizeSearchText(title)}\0${normalizeSearchText(artist)}\0${normalizeSearchText(album)}`;
+}
+
+export function uniqueCatalogSongs(local: PlayerItem[], songs: CatalogSearchSong[]): CatalogSearchSong[] {
+  const seen = new Set(local.filter((item) => item.type === "track")
+    .map((item) => catalogIdentity(item.title, item.artist ?? "", item.album)));
+  return songs.filter((song) => {
+    const identity = catalogIdentity(song.title, song.artist, song.album ?? "");
+    if (!song.title.trim() || seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
+}
+
+export function uniqueCatalogAlbums(local: PlayerItem[], albums: CatalogCollectionAlbum[]): CatalogCollectionAlbum[] {
+  const seen = new Set(local.filter((item) => item.type === "album")
+    .map((item) => catalogIdentity(item.title, item.artist ?? "")));
+  return albums.filter((album) => {
+    const identity = catalogIdentity(album.title, album.artist);
+    if (!album.title.trim() || !album.artist.trim() || seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
+}
 
 export function recordingsOutsideTop<T>(recordings: T[], top: T | null, topRendered: boolean): T[] {
   return topRendered && top ? recordings.filter((recording) => recording !== top) : recordings;

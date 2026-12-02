@@ -10,7 +10,7 @@ import { CHARTS, chartIdentity, chartKey, compatibleChartRecording, matchChartEn
 import { cachedChart, type CachedChart, type ChartCacheStore } from "./chart-cache";
 import { cachedChartSource } from "./chart-source";
 import { videoMatchesRequest, type RequestChoice } from "./request-match";
-import { readRequestRecording, requestRecording, searchRecordings, youtubeSource } from "./music-requests";
+import { readRequestRecording, requestRecording, searchCatalogRecordings, youtubeSource } from "./music-requests";
 import { trackPlayerItem } from "./player-protocol";
 
 const connections = globalThis as typeof globalThis & { __mintChartRedis?: ReturnType<typeof createRedis> };
@@ -106,10 +106,10 @@ export async function chartAcquisition(userId: string, input: { chart: string; e
     message: local.reason, query, results: [] };
   let token = input.token;
   if (!token && !input.youtubeUrl) {
-    const results = await searchRecordings(userId, query, fetch, entry.isrc);
+    const { items: results } = await searchCatalogRecordings(userId, query);
     const safe = results.filter((result) => compatibleChartRecording(entry, result) &&
       (entry.recordingId === result.id || entry.durationSec && result.durationSec) &&
-      (!entry.isrc || result.isrcs?.includes(entry.isrc)) &&
+      (!entry.isrc || result.isrcs?.includes(entry.isrc) || entry.recordingId === result.id) &&
       (!entry.album || result.album && chartKey(entry.album) === chartKey(result.album)));
     if (safe.length === 1) token = safe[0]!.token;
   }

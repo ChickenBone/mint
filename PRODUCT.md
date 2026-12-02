@@ -42,7 +42,7 @@ Mint is a self-hosted listening service: private files, personal collections and
 - The NAS compose stack includes its own acquisition/finalization worker. Volunteer machines are optional and their counts do not describe the local worker.
 - V3.1 removed the embedded Plexamp UI, assets, patches and compatibility APIs entirely. V3.5 adds Mint-owned measured analysis, content-aware Smart Fades/normalization, native collaborative/smart playlists, discovery, private listening history, connected device handoff and opt-in parties. These need no Plex Pass; no proprietary engine or entitlement spoofing is used. Audio-descriptor similarity is not a neural model; tempo and key have explicit estimate confidence.
 - Android Chrome can install Mint as a standalone HTTPS PWA. Its service worker caches only a generic, account-free offline player shell. Explicit account-scoped audio downloads live in IndexedDB with device storage controls, seven-day renewal and logout cleanup. Authenticated HTML, API responses and lyrics are not service-worker cached. Android can suspend background work or evict browser storage; native-style background guarantees are not offered.
-- Massive libraries are a searchable backlog, not the default homepage. Recommendations are bounded; full matching collections use frozen server-side ID queues and progressive 100-song metadata windows. Search accepts reordered words, accents, prefixes and conservative typos. Explicit signed MusicBrainz recording requests feed existing acquisition; external sources/configuration remain necessary.
+- Massive libraries are a searchable backlog, not the default homepage. Recommendations are bounded; full matching collections use frozen server-side ID queues and progressive 100-song metadata windows. Search accepts reordered words, accents, prefixes and conservative typos. Search beyond the local library uses the required metadata catalog, never direct MusicBrainz search; explicit signed catalog recording requests feed existing acquisition, and external sources/configuration remain necessary.
 - Optional Spotify OAuth mirrors accessible playlist metadata read-only, preserves order/duplicates and plays only confidently matched local Plex music. Missing/ambiguous/unavailable songs remain visible and never automatically download. Spotify's account, app approval and current development-mode restrictions apply; its audio and analysis APIs are not used.
 - Native Settings offers opt-in, local-only Stats for nerds: bounded ephemeral engine observations and the current track's existing measured analysis. It never uploads traces, schedules analysis, invents decoder/throughput/FPS/DSP data or widens native admin access. See [measured fields and limits](docs/mobile-playback.md#local-stats-for-nerds).
 
@@ -70,6 +70,11 @@ not fabricated editorial catalogs. Browsing and chart playback never acquire mus
 missing recordings require a separate explicit Search request. Podcasts,
 audiobooks and live events are not supported catalog claims. Browser DSP/Smart
 Fades and device/party capabilities must not be advertised as native parity.
+
+The standalone metadata catalog is a required, always-on service for Search
+beyond the playable library and saved-request metadata enrichment. When it is
+temporarily unavailable, show an explicit unavailable state, never an empty-result
+claim; local-library search and playback remain available.
 
 ## Approved V3.1 / V3.5 scope
 

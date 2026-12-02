@@ -89,6 +89,18 @@ def test_search_demand_targets_enabled_high_quality_sources(every_source, settin
     assert demand.plan(disabled, signal, lambda *_: []) == []
 
 
+def test_recording_import_demand_uses_only_shared_musicbrainz_crawl_jobs(every_source):
+    song = {"source": "musicbrainz", "country": "global", "kind": "song", "provider_id": SONG}
+    signal = demand.Signal(type="recording", title="First Light", artist="Mint Fixture")
+    jobs = demand.plan(every_source, signal, lambda *_: [song])
+    assert jobs == [
+        ("mb-search", "global", "song", "first light mint fixture", demand.SEARCH_PRIORITY),
+        ("mb-lookup", "global", "song", SONG, demand.SEARCH_PRIORITY),
+    ]
+    assert demand.plan(replace(every_source, musicbrainz_enabled=False), signal, lambda *_: [song]) == []
+    assert demand.plan(every_source, demand.Signal(type="recording", title="First"), lambda *_: []) == []
+
+
 def test_artist_and_album_pages_fill_out_known_catalog_entities(every_source):
     artists = [
         {"source": "musicbrainz", "country": "global", "kind": "artist", "provider_id": MBID},
@@ -231,6 +243,74 @@ def test_served_search_demand_ingests_results_then_decays(store):
             (job["key"],),
         ).fetchone()
     assert served == {"priority": 0, "later": True}
+    with store.transaction() as conn:
+        lookup = conn.execute(
+            "SELECT task FROM jobs WHERE task='mb-lookup' AND provider_id=%s", (SONG,)
+        ).fetchone()
+    assert lookup == {"task": "mb-lookup"}
+
+
+def test_recording_lookup_retains_version_video_and_duration_evidence(store):
+    from catalog.crawler import process
+
+    with store.transaction() as conn:
+        store.enqueue(conn, "mb-lookup", "global", "song", SONG, 100)
+    job = next(job for job in store.claim(count=10) if job["provider_id"] == SONG)
+    sources = MagicMock()
+    sources.fetch.return_value = {
+        "id": SONG, "title": "First", "length": 181000, "video": False,
+        "disambiguation": "studio recording",
+        "artist-credit": [{"name": "Mint Fixture", "artist": {"id": MBID}}],
+    }
+    process(store, sources, job)
+    with store.transaction() as conn:
+        metadata = conn.execute(
+            "SELECT metadata FROM entity_annotations WHERE key=%s",
+            (f"musicbrainz:global:song:{SONG}",),
+        ).fetchone()["metadata"]
+    assert metadata == {"duration_ms": 181000, "video": False, "disambiguation": "studio recording"}
+
+
+@pytest.mark.parametrize("state", ["stale", "fresh", "leased", "retry", "deferred", "dead"])
+@pytest.mark.parametrize("task", ["mb-search", "mb-lookup"])
+def test_recording_import_refresh_preserves_success_cache_leases_and_backoff(store, state, task):
+    from catalog.store import DETAIL_REFRESH_SECONDS, SEARCH_REFRESH_SECONDS
+    from catalog.model import musicbrainz_entity
+
+    batch = demand.Batch(signals=[{
+        "type": "recording", "title": "First Light", "artist": "Mint Fixture"
+    }])
+    if task == "mb-lookup":
+        with store.transaction() as conn:
+            store.ingest(conn, [musicbrainz_entity("song", {
+                "id": SONG, "title": "First Light",
+                "artist-credit": [{"name": "Mint Fixture", "artist": {"id": MBID}}],
+            })], schedule=False)
+    demand.record(store, batch)
+    interval = SEARCH_REFRESH_SECONDS if task == "mb-search" else DETAIL_REFRESH_SECONDS
+    with store.transaction() as conn:
+        conn.execute(
+            """UPDATE jobs SET ready=false,due_at=now()+make_interval(secs=>%s),
+                 attempts=%s,last_error=%s,dead=%s,
+                 lease_until=CASE WHEN %s THEN now()+interval '1 minute' ELSE '-infinity' END
+               WHERE task=%s""",
+            (
+                interval - (300 if state == "fresh" else 7200),
+                1 if state == "retry" else 0,
+                "provider backoff" if state in ("retry", "deferred") else None,
+                state == "dead", state == "leased", task,
+            ),
+        )
+        before = conn.execute("SELECT due_at FROM jobs WHERE task=%s", (task,)).fetchone()
+    demand.record(store, batch)
+    with store.transaction() as conn:
+        after = conn.execute(
+            "SELECT due_at,ready,due_at<=now() AS due FROM jobs WHERE task=%s", (task,)
+        ).fetchone()
+    if state == "stale":
+        assert after["due"] and after["ready"]
+    else:
+        assert after["due_at"] == before["due_at"] and not after["ready"]
 
 
 def test_album_demand_survives_ranking_and_propagates_through_repair(store):

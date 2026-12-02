@@ -7,15 +7,23 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { and, eq } from "drizzle-orm";
 import { schema } from "@mint/core/db";
 import { signToken } from "@mint/core/crypto";
-import { catalogCollectionRecordings, catalogRecordingMetadata, groupRecordingVersions, readRequestRecording, requestRecording,
-  searchCatalogRecordings, searchRecordingMetadata, searchRecordings, youtubeSource, type RecordingVersionCandidate } from "../src/lib/music-requests";
+import { catalogCollectionRecordings, catalogRecordingMetadata, groupRecordingVersions, readRequestCatalogSong, readRequestRecording, requestRecording,
+  searchCatalogRecordings, searchRecordings, youtubeSource, type RecordingVersionCandidate } from "../src/lib/music-requests";
 import { albumPlayerId, artistPlayerId } from "../src/lib/player-protocol";
-import { publicCacheFixture } from "../../../packages/core/src/public-cache-fixture";
 
-const catalogFixture = () => ({ recordings: [{
-  id: randomUUID(), title: "First Light", length: 90000, score: 100,
-  "artist-credit": [{ name: "Mint Fixture" }], releases: [{ title: "Browser Sessions" }],
-}] });
+const catalogSong = (id: string, title = "First Light", artist = "Mint Fixture", album: string | null = "Browser Sessions") => ({
+  key: `musicbrainz:global:song:${id}`, source: "musicbrainz", kind: "song", provider_id: id, title, artist, album,
+});
+function makeCatalogFetcher(rows: ReturnType<typeof catalogSong>[], durationMs = 90_000): typeof fetch {
+  return async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/search") return Response.json({ mode: "hybrid",
+      results: url.searchParams.get("kind") === "artist" ? [] : rows });
+    const key = decodeURIComponent(url.pathname.slice("/v1/entities/".length));
+    const entity = rows.find((row) => row.key === key);
+    return Response.json({ entity, annotations: { duration_ms: durationMs }, edges: [] });
+  };
+}
 
 test("recording tokens validate owner, signature, purpose, expiry and signed metadata without a database", () => {
   const secret = process.env.MINT_SIGNING_SECRET;
@@ -34,27 +42,83 @@ test("recording tokens validate owner, signature, purpose, expiry and signed met
   }
 });
 
-test("search uses catalog graph recordings and a MusicBrainz cooldown cannot fail a catalog answer", async () => {
+test("recording search uses the catalog only and surfaces catalog availability", async () => {
   const id = randomUUID(), env = { MINT_CATALOG_URL: "http://catalog.test" };
-  const row = (provider_id: string, extra = {}) => ({ key: `musicbrainz:global:song:${provider_id}`, source: "musicbrainz", kind: "song",
-    provider_id, title: "Red Lipstick", artist: "Rihanna", album: "Talk That Talk", ...extra });
-  const seen: string[] = [];
-  const fetcher = (async (input: string | URL) => {
-    const url = new URL(String(input)); seen.push(url.pathname);
-    if (url.pathname === "/v1/search") return Response.json({ mode: "hybrid", results: [row(id), row(id),
-      { ...row("not-a-uuid"), source: "spotify" }, row(randomUUID(), { artist: "" })] });
-    return Response.json({ entity: row(id), annotations: { duration_ms: 217_400 } });
-  }) as typeof fetch;
+  const row = catalogSong(id, "Red Lipstick", "Rihanna", "Talk That Talk"), seen: URL[] = [];
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input)); seen.push(url);
+    if (url.pathname === "/v1/search") return Response.json({ mode: "hybrid", results: [row, row,
+      { ...row, provider_id: "not-a-uuid" }, { ...row, provider_id: randomUUID(), artist: "" }] });
+    return Response.json({ entity: row, annotations: { duration_ms: 217_400 } });
+  };
   const items = await catalogRecordingMetadata("rhianna", { catalog: { env, fetcher } });
   assert.deepEqual(items, [{ id, title: "Red Lipstick", artist: "Rihanna", album: "Talk That Talk", durationSec: 217 }]);
-  assert.equal(seen.filter((path) => path === "/v1/search").length, 1);
-  assert.equal(await catalogRecordingMetadata("rhianna", { catalog: { env: {}, fetcher } }), null, "unconfigured catalog defers to MusicBrainz");
-  const empty = (async () => Response.json({ mode: "hybrid", results: [] })) as typeof fetch;
-  const answer = await searchCatalogRecordings("owner", "rhianna", { catalog: { env, fetcher: empty }, cache: false,
-    fetcher: async () => new Response(null, { status: 503 }) });
-  assert.deepEqual({ items: answer.items, artists: answer.artists }, { items: [], artists: [] }, "an empty catalog answer survives a busy MusicBrainz");
-  await assert.rejects(searchCatalogRecordings("owner", "rhianna", { catalog: { env, fetcher: async () => new Response(null, { status: 500 }) },
-    cache: false, fetcher: async () => new Response(null, { status: 503 }) }), /busy/, "both unavailable still reports the outage");
+  assert.ok(seen.length > 0 && seen.every((url) => url.origin === env.MINT_CATALOG_URL));
+  assert.equal(await catalogRecordingMetadata("rhianna", { catalog: { env: {}, fetcher } }), null,
+    "an unconfigured catalog does not trigger an upstream search");
+  const empty = async () => Response.json({ mode: "hybrid", results: [] });
+  const answer = await searchCatalogRecordings("owner", "rhianna", { catalog: { env, fetcher: empty } });
+  assert.deepEqual({ items: answer.items, artists: answer.artists }, { items: [], artists: [] });
+  assert.equal(answer.catalog.relevance, "empty");
+  const unavailable = await searchCatalogRecordings("owner", "rhianna", {
+    catalog: { env, fetcher: async () => new Response(null, { status: 503 }) },
+  });
+  assert.equal(unavailable.catalog.status, "unavailable");
+  assert.deepEqual(unavailable.items, []);
+});
+
+test("listener search includes deduplicated catalog-only songs and albums", async () => {
+  const env = { MINT_CATALOG_URL: "http://catalog.test" };
+  const row = (key: string, source: string, kind: "artist" | "album" | "song", provider_id: string,
+    title: string, artist: string, album: string | null = null) =>
+    ({ key, source, kind, provider_id, title, artist, album });
+  const songs = [
+    row("deezer:song:1", "deezer", "song", "1", "Hotline Bling", "Drake", "Views"),
+    row("ytmusic:song:1", "ytmusic", "song", "video-1", "Hotline Bling", "Drake", "Views"),
+    row("deezer:song:2", "deezer", "song", "2", "POPSTAR (feat. Drake)", "DJ Khaled", "POPSTAR"),
+    row("deezer:song:3", "deezer", "song", "3", "POPSTAR (feat. Drake)", "DJ Khaled", "POPSTAR"),
+  ];
+  const albums = [
+    row("ytmusic:album:1", "ytmusic", "album", "album-1", "ICEMAN", "Drake"),
+    row("deezer:album:1", "deezer", "album", "album-2", "Care Package", "Drake"),
+    row("ytmusic:album:2", "ytmusic", "album", "album-3", "Care Package", "Drake"),
+  ];
+  const artists = [
+    row("ytmusic:artist:1", "ytmusic", "artist", "channel-1", "Drake", "Drake"),
+    row("deezer:artist:1", "deezer", "artist", "artist-1", "Drake", ""),
+  ];
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    const kind = url.searchParams.get("kind");
+    const results = kind === "song" ? songs : kind === "album" ? albums : kind === "artist" ? artists : [];
+    return Response.json({ mode: "hybrid", has_more: false, results });
+  };
+  const globalDb = globalThis as unknown as { __mintDb?: unknown }, previousDb = globalDb.__mintDb;
+  const secret = process.env.MINT_SIGNING_SECRET;
+  globalDb.__mintDb = { db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }) } };
+  process.env.MINT_SIGNING_SECRET = "music-request-fixture-secret-at-least-32-characters";
+  try {
+  const answer = await searchCatalogRecordings("owner", "Drake", { catalog: { env, fetcher } });
+  assert.deepEqual(answer.songs.map(({ title, artist }) => [title, artist]), [
+    ["Hotline Bling", "Drake"], ["POPSTAR (feat. Drake)", "DJ Khaled"],
+  ]);
+  assert.deepEqual(answer.albums.map(({ title, artist }) => [title, artist]), [
+    ["ICEMAN", "Drake"], ["Care Package", "Drake"],
+  ]);
+  assert.deepEqual(answer.artists.map((artist) => artist.name), ["Drake"]);
+  const song = answer.songs[0]!;
+  assert.equal(song.id, song.key);
+  assert.deepEqual(readRequestCatalogSong("owner", song.token), {
+    key: song.key, title: song.title, artist: song.artist, album: song.album, durationSec: null,
+  });
+  assert.throws(() => readRequestCatalogSong("other", song.token), /expired/);
+  assert.throws(() => readRequestRecording("owner", song.token), /expired/, "a provisional song cannot authorize a canonical recording");
+  assert.throws(() => readRequestCatalogSong("owner", `${song.token}broken`), /expired/);
+  await assert.rejects(requestRecording("other", song.token), /expired/);
+  } finally {
+    globalDb.__mintDb = previousDb;
+    if (secret === undefined) delete process.env.MINT_SIGNING_SECRET; else process.env.MINT_SIGNING_SECRET = secret;
+  }
 });
 
 test("catalog search collapses duplicate recordings of one song onto its own-album version", async () => {
@@ -361,179 +425,8 @@ test("pinned recording sources fail closed before any database write when metada
   }
 });
 
-test("recording metadata prefers the validated mirror and keeps queries bounded and escaped", async () => {
-  const fixture = catalogFixture();
-  const calls: URL[] = [];
-  const fetcher: typeof fetch = async (input, init) => {
-    const target = new URL(String(input)); calls.push(target);
-    assert.equal(init?.redirect, "error");
-    assert.ok(init?.signal);
-    assert.ok(new Headers(init?.headers).get("user-agent")?.startsWith("Mint/"));
-    assert.equal(new Headers(init?.headers).get("accept"), "application/json");
-    assert.equal(target.searchParams.get("limit"), "10");
-    assert.equal(target.searchParams.get("fmt"), "json");
-    return Response.json(fixture);
-  };
-  const items = await searchRecordingMetadata('  First "Light"*  ', fetcher, undefined, { mirrorUrl: "http://mirror.test:5000/ws/2/" });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]!.href.split("?")[0], "http://mirror.test:5000/ws/2/recording");
-  assert.equal(calls[0]!.searchParams.get("query"), 'First \\"Light\\"\\*');
-  assert.equal(items[0]!.durationSec, 90);
-  assert.equal(items[0]!.artist, "Mint Fixture");
-  assert.equal("token" in items[0]!, false);
-  assert.equal("existing" in items[0]!, false);
-  await searchRecordingMetadata("fixture", fetcher, "US-ABC-12-34567", { mirrorUrl: "" });
-  assert.equal(calls[1]!.searchParams.get("query"), "isrc:USABC1234567");
-  for (const query of ["a", " ".repeat(10), "x".repeat(101)]) await assert.rejects(searchRecordingMetadata(query, fetcher));
-  assert.equal(calls.length, 2, "invalid queries must never reach a provider");
-});
-
-test("web recording search reads the server mirror configuration", async () => {
-  const previous = process.env.MUSICBRAINZ_MIRROR_URL;
-  process.env.MUSICBRAINZ_MIRROR_URL = "https://mirror.test/ws/2";
-  try {
-    await searchRecordingMetadata("fixture", async (input) => {
-      assert.equal(new URL(String(input)).origin, "https://mirror.test");
-      return Response.json(catalogFixture());
-    });
-  } finally {
-    if (previous === undefined) delete process.env.MUSICBRAINZ_MIRROR_URL; else process.env.MUSICBRAINZ_MIRROR_URL = previous;
-  }
-});
-
-test("catalog video recordings and unrepresented editions never become signed audio duration evidence", async () => {
-  const base = catalogFixture().recordings[0]!;
-  const items = await searchRecordingMetadata("fixture", async () => Response.json({ recordings: [
-    base,
-    { ...base, id: randomUUID(), video: true, length: 244000 },
-    { ...base, id: randomUUID(), disambiguation: "live at the fixture hall", length: 260000 },
-    { ...base, id: randomUUID(), disambiguation: "cover", length: 185000 },
-    { ...base, id: randomUUID(), disambiguation: "album version", video: false },
-  ] }), undefined, { mirrorUrl: "" });
-  assert.equal(items.length, 2);
-  assert.ok(items.every((item) => item.durationSec === 90));
-  assert.ok(items.every((item) => !("video" in item) && !("disambiguation" in item)), "public DTO stays unchanged");
-});
-
-test("invalid mirror bases never receive a fetch and fall back to canonical public search", async () => {
-  for (const mirrorUrl of ["not a URL", "ftp://mirror.test/ws/2", "https://user:secret@mirror.test/ws/2",
-    "https://mirror.test/ws/2?query=other", "https://mirror.test/ws/2#fragment", "https://mirror.test/arbitrary",
-    "https://mirror.test/prefix/ws/2", "https://musicbrainz.org/ws/2"]) {
-    let calls = 0;
-    await searchRecordingMetadata("fixture", async (input) => {
-      calls++;
-      assert.equal(new URL(String(input)).origin, "https://musicbrainz.org");
-      assert.equal(new URL(String(input)).pathname, "/ws/2/recording");
-      return Response.json(catalogFixture());
-    }, undefined, { mirrorUrl });
-    assert.equal(calls, 1);
-  }
-});
-
-test("unavailable, malformed and oversized mirror responses fall back without hiding public failures", async () => {
-  const badMirrors = [
-    () => { throw new Error("offline"); },
-    () => new Response(null, { status: 503 }),
-    () => new Response(null, { status: 302, headers: { location: "http://other.test/" } }),
-    () => new Response("not JSON"),
-    () => Response.json({ error: "unavailable", recordings: [] }),
-    () => Response.json({ recordings: [{}] }),
-    () => Response.json({ recordings: [{ ...catalogFixture().recordings[0], length: -1 }] }),
-    () => Response.json({ recordings: [{ ...catalogFixture().recordings[0], "artist-credit": [] }] }),
-    () => Response.json({ recordings: Array.from({ length: 11 }, () => catalogFixture().recordings[0]) }),
-    () => new Response("x".repeat(1_000_001)),
-  ];
-  for (const bad of badMirrors) {
-    const calls: string[] = [];
-    const results = await searchRecordingMetadata("fixture", async (input) => {
-      const host = new URL(String(input)).hostname; calls.push(host);
-      return host === "mirror.test" ? bad() : Response.json(catalogFixture());
-    }, undefined, { mirrorUrl: "https://mirror.test/ws/2" });
-    assert.equal(results.length, 1);
-    assert.deepEqual(calls, ["mirror.test", "musicbrainz.org"]);
-  }
-  for (const status of [429, 503]) await assert.rejects(searchRecordingMetadata("fixture", async () => new Response(null, { status }), undefined, { mirrorUrl: "" }), /busy/);
-  await assert.rejects(searchRecordingMetadata("fixture", async () => new Response("x".repeat(1_000_001)), undefined, { mirrorUrl: "" }), /too large/);
-  await assert.rejects(searchRecordingMetadata("fixture", async () => Response.json({ recordings: [{}] }), undefined, { mirrorUrl: "" }), /invalid response/);
-  assert.deepEqual(await searchRecordingMetadata("fixture", async () => Response.json({ recordings: [] }), undefined, { mirrorUrl: "" }), []);
-});
-
-test("client cancellation stops mirror fallback, body reads and cached responses", async () => {
-  const before = new AbortController(); before.abort();
-  let calls = 0;
-  await assert.rejects(searchRecordingMetadata("fixture", async () => { calls++; return Response.json(catalogFixture()); }, undefined, { signal: before.signal }));
-  assert.equal(calls, 0);
-  const during = new AbortController();
-  await assert.rejects(searchRecordingMetadata("fixture", async (_input, init) => {
-    calls++;
-    during.abort();
-    assert.equal(init?.signal?.aborted, true);
-    throw during.signal.reason;
-  }, undefined, { mirrorUrl: "https://mirror.test/ws/2", signal: during.signal }), { name: "AbortError" });
-  assert.equal(calls, 1, "an aborted mirror request must not fall back");
-  for (const highWaterMark of [0, 1]) {
-    const bodyAbort = new AbortController();
-    let cancelled = false;
-    await assert.rejects(searchRecordingMetadata("fixture", async () => new Response(new ReadableStream({
-      pull() { bodyAbort.abort(); },
-      cancel() { cancelled = true; },
-    }, { highWaterMark })), undefined, { mirrorUrl: "", signal: bodyAbort.signal }), { name: "AbortError" });
-    assert.equal(cancelled, true);
-  }
-});
-
-test("metadata cache is bounded, expires, isolates configuration and never stores failed responses", async () => {
-  let calls = 0, now = Date.now();
-  const store = publicCacheFixture(() => now);
-  const fixture = catalogFixture();
-  const fetcher: typeof fetch = async () => { calls++; return Response.json(fixture); };
-  const options = { mirrorUrl: "", cache: true, cacheStore: store.cache };
-  const first = await searchRecordingMetadata("fixture", fetcher, undefined, options);
-  first[0]!.title = "changed";
-  assert.equal((await searchRecordingMetadata("fixture", fetcher, undefined, options))[0]!.title, "First Light");
-  assert.equal(calls, 1, "cached results are defensive metadata copies");
-  const cancelled = new AbortController(); cancelled.abort();
-  await assert.rejects(searchRecordingMetadata("fixture", fetcher, undefined, { ...options, signal: cancelled.signal }));
-  assert.equal(calls, 1);
-  now += 3601_000;
-  await searchRecordingMetadata("fixture", fetcher, undefined, options);
-  assert.equal(calls, 2);
-  for (let i = 0; i < 128; i++) {
-    now += 2100;
-    await searchRecordingMetadata(`fixture ${i}`, fetcher, undefined, options);
-  }
-  await searchRecordingMetadata("fixture", fetcher, undefined, options);
-  assert.equal(calls, 130, "hot-memory eviction retains public entries in the shared store");
-  now += 2100;
-  await searchRecordingMetadata("fixture", fetcher, undefined, { ...options, mirrorUrl: "https://mirror.test/ws/2" });
-  assert.equal(calls, 131);
-  let failures = 0;
-  const failing: typeof fetch = async () => { failures++; return new Response(null, { status: 503 }); };
-  const failed = publicCacheFixture(() => now);
-  for (let i = 0; i < 2; i++) await assert.rejects(searchRecordingMetadata("fixture", failing, undefined,
-    { ...options, cacheStore: failed.instance() }), /busy/);
-  assert.equal(failures, 1, "provider cooldown prevents retries for identical or different failed reads");
-});
-test("public recording searches coalesce across stores and do not share signed/local account outputs", async () => {
-  const fixture = publicCacheFixture(), raw = catalogFixture();
-  let calls = 0;
-  const fetcher: typeof fetch = async (_input, init) => {
-    calls++; assert.equal(init?.redirect, "error");
-    assert.equal(new Headers(init?.headers).get("authorization"), null);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    return Response.json(raw);
-  };
-  const results = await Promise.all(Array.from({ length: 30 }, (_, index) => searchRecordingMetadata("First Light", fetcher,
-    undefined, { mirrorUrl: "", cacheStore: index % 2 ? fixture.cache : fixture.instance() })));
-  assert.ok(results.every((rows) => rows[0]!.id === raw.recordings[0]!.id)); assert.equal(calls, 1);
-  await searchRecordingMetadata("First Light", fetcher, undefined, { mirrorUrl: "", cacheStore: fixture.instance() });
-  assert.equal(calls, 1, "31 searches use one public provider call");
-  const values = [...fixture.entries.values()].map((entry) => entry.value).join("");
-  assert.ok(!values.includes('"token"')); assert.ok(!values.includes('"existing"'));
-});
-
-test("cached metadata still resolves local status and signs for each searching account without acquiring tracks", async () => {
-  const fixture = catalogFixture(), globalDb = globalThis as unknown as { __mintDb?: unknown };
+test("catalog metadata resolves local status and signs for each account without acquiring tracks", async () => {
+  const id = randomUUID(), row = catalogSong(id), globalDb = globalThis as unknown as { __mintDb?: unknown };
   const previous = globalDb.__mintDb, secret = process.env.MINT_SIGNING_SECRET;
   let local: Array<{ id: string; recordingId: string; title: string; artist: string; durationSec: number | null;
     stage: "ready"; error: null; detail: null; playable: boolean }> = [];
@@ -543,29 +436,29 @@ test("cached metadata still resolves local status and signs for each searching a
   } };
   process.env.MINT_SIGNING_SECRET = "music-request-fixture-secret-at-least-32-characters";
   try {
-    const fetcher: typeof fetch = async () => { fetches++; return Response.json(fixture); };
-    const options = { mirrorUrl: "", cache: true, cacheStore: publicCacheFixture().cache };
-    const first = await searchRecordings("owner", "fixture", fetcher, undefined, options);
+    const fetcher: typeof fetch = async (input) => { fetches++; return makeCatalogFetcher([row])(input); };
+    const options = { catalog: { env: { MINT_CATALOG_URL: "http://catalog.test" }, fetcher } };
+    const first = await searchRecordings("owner", "fixture", options);
     assert.equal(first[0]!.existing, null);
-    assert.equal(readRequestRecording("owner", first[0]!.token).id, fixture.recordings[0]!.id);
-    local = [{ id: randomUUID(), recordingId: fixture.recordings[0]!.id, title: fixture.recordings[0]!.title,
-      artist: fixture.recordings[0]!["artist-credit"][0]!.name, durationSec: 90,
+    assert.equal(readRequestRecording("owner", first[0]!.token).id, id);
+    local = [{ id: randomUUID(), recordingId: id, title: "First Light",
+      artist: "Mint Fixture", durationSec: 90,
       stage: "ready", error: null, detail: null, playable: false }];
-    const second = await searchRecordings("other", "fixture", fetcher, undefined, options);
+    const second = await searchRecordings("other", "fixture", options);
     assert.equal(second[0]!.existing?.playable, false);
-    assert.equal(readRequestRecording("other", second[0]!.token).id, fixture.recordings[0]!.id);
+    assert.equal(readRequestRecording("other", second[0]!.token).id, id);
     assert.throws(() => readRequestRecording("owner", second[0]!.token), /expired/);
     local = [{ ...local[0]!, playable: true }];
-    assert.equal((await searchRecordings("owner", "fixture", fetcher, undefined, options))[0]!.existing?.playable, true);
+    assert.equal((await searchRecordings("owner", "fixture", options))[0]!.existing?.playable, true);
     for (const conflict of [{ title: "First Light (Live)" }, { artist: "Different Artist" }, { durationSec: 93 }]) {
       local = [{ ...local[0]!, title: "First Light", artist: "Mint Fixture", durationSec: 90, ...conflict }];
-      assert.equal((await searchRecordings("owner", "fixture", fetcher, undefined, options))[0]!.existing, null,
+      assert.equal((await searchRecordings("owner", "fixture", options))[0]!.existing, null,
         "an exact MBID does not hide a known title, artist or duration conflict");
     }
     local = [{ ...local[0]!, title: "First Light", artist: "Mint Fixture", durationSec: null }];
-    assert.equal((await searchRecordings("owner", "fixture", fetcher, undefined, options))[0]!.existing?.playable, true,
+    assert.equal((await searchRecordings("owner", "fixture", options))[0]!.existing?.playable, true,
       "missing duration does not veto an otherwise compatible exact link");
-    assert.equal(fetches, 1); assert.equal(reads, 7);
+    assert.equal(fetches, 14); assert.equal(reads, 7);
   } finally {
     globalDb.__mintDb = previous;
     if (secret === undefined) delete process.env.MINT_SIGNING_SECRET; else process.env.MINT_SIGNING_SECRET = secret;
@@ -591,22 +484,22 @@ test("signed recording requests are account-bound, duplicate-safe, retriable and
   const previous = globalDb.__mintDb, secret = process.env.MINT_SIGNING_SECRET;
   globalDb.__mintDb = { db, pool }; process.env.MINT_SIGNING_SECRET = "music-request-fixture-secret-at-least-32-characters";
   try {
-    for (const name of ["0000_init", "0001_workers", "0002_drop_previews", "0003_track_artwork_url", "0004_existing_library", "0009_playback_scale", "0019_source_choices"]) {
+    for (const name of ["0000_init", "0001_workers", "0002_drop_previews", "0003_track_artwork_url", "0004_existing_library", "0009_playback_scale", "0019_source_choices", "0021_catalog_song_requests"]) {
       const source = await readFile(new URL(`../../../packages/core/migrations/${name}.sql`, import.meta.url), "utf8");
       for (const statement of source.replaceAll('"public".', `"${namespace}".`).split("--> statement-breakpoint")) if (statement.trim()) await pool.query(statement);
     }
     const [owner, other] = await db.insert(schema.users).values(["owner", "other"].map((name) =>
       ({ email: `${name}@requests.test`, name, status: "active" as const, passwordHash: "fixture" }))).returning();
     const id = randomUUID(), item = { id, title: "First Light", artist: "Mint Fixture", album: "Browser Sessions", durationSec: 90 };
+    const searchRow = catalogSong(id, item.title, item.artist, item.album);
     let catalogCalls = 0;
-    const cacheStore = publicCacheFixture().cache;
-    const fetcher: typeof fetch = async (input, init) => {
+    const fetcher: typeof fetch = async (input) => {
       catalogCalls++;
-      assert.equal(new URL(String(input)).hostname, "musicbrainz.org");
-      assert.ok(new Headers(init?.headers).get("user-agent")?.startsWith("Mint/"));
-      return Response.json({ recordings: [{ id, title: item.title, length: 90000, "artist-credit": [{ name: item.artist }], releases: [{ title: item.album }] }] });
+      assert.equal(new URL(String(input)).origin, "http://catalog.test");
+      return makeCatalogFetcher([searchRow])(input);
     };
-    const results = await searchRecordings(owner!.id, "first light", fetcher, undefined, { mirrorUrl: "", cache: true, cacheStore });
+    const searchOptions = { catalog: { env: { MINT_CATALOG_URL: "http://catalog.test" }, fetcher } };
+    const results = await searchRecordings(owner!.id, "first light", searchOptions);
     assert.equal(results.length, 1); assert.equal(results[0]!.existing, null);
     assert.equal(await db.$count(schema.tracks), 0, "metadata search must not create library tracks");
     assert.equal(await db.$count(schema.userTracks), 0, "metadata search must not grant ownership");
@@ -632,14 +525,14 @@ test("signed recording requests are account-bound, duplicate-safe, retriable and
     const [stored] = await db.select().from(schema.tracks).where(eq(schema.tracks.id, trackId));
     assert.equal(stored!.youtubeVideoId, "abcdefghijk"); assert.equal(stored!.error, null);
     await db.update(schema.tracks).set({ stage: "ready" }).where(eq(schema.tracks.id, trackId));
-    const readyWithoutFile = await searchRecordings(other!.id, "first light", fetcher, undefined, { mirrorUrl: "", cache: true, cacheStore });
+    const readyWithoutFile = await searchRecordings(other!.id, "first light", searchOptions);
     assert.equal(readyWithoutFile[0]!.existing?.playable, false, "a ready-looking stage is not proof of playable audio");
     assert.equal(readRequestRecording(other!.id, readyWithoutFile[0]!.token).id, id);
     assert.throws(() => readRequestRecording(owner!.id, readyWithoutFile[0]!.token), /expired/);
     assert.equal(await db.$count(schema.userTracks), 1, "cached metadata does not become owned by the searching account");
     await db.update(schema.tracks).set({ filePath: "/fixture/audio.flac" }).where(eq(schema.tracks.id, trackId));
-    assert.equal((await searchRecordings(owner!.id, "first light", fetcher, undefined, { mirrorUrl: "", cache: true, cacheStore }))[0]!.existing?.playable, true);
-    assert.equal(catalogCalls, 1, "local playability and signing are refreshed independently of cached metadata");
+    assert.equal((await searchRecordings(owner!.id, "first light", searchOptions))[0]!.existing?.playable, true);
+    assert.equal(catalogCalls, 6, "each metadata search queries the catalog; local playability and signing are refreshed separately");
     const releaseId = randomUUID(), alternateId = randomUUID();
     await db.update(schema.tracks).set({ mbReleaseGroupId: releaseId }).where(eq(schema.tracks.id, trackId));
     const release = { key: `musicbrainz:global:album:${releaseId}`, source: "musicbrainz", kind: "album",
@@ -672,8 +565,28 @@ test("signed recording requests are account-bound, duplicate-safe, retriable and
     assert.equal((await requestRecording(other!.id, secondToken)).needsQueue, false);
     const wrongRecording = signToken("music-request", { userId: owner!.id, recording: { ...item, id: randomUUID(), title: "Other Recording" } }, 60000);
     await assert.rejects(requestRecording(owner!.id, wrongRecording, "https://youtu.be/abcdefghijk", undefined, sourceReader), /identity mismatch/);
-    await assert.rejects(searchRecordings(owner!.id, "fixture", async () => new Response(null, { status: 429 })), /busy/);
-    await assert.rejects(searchRecordings(owner!.id, "fixture", async () => new Response("x".repeat(1_000_001))), /too large/);
+    await assert.rejects(searchRecordings(owner!.id, "fixture", {
+      catalog: { env: { MINT_CATALOG_URL: "http://catalog.test" }, fetcher: async () => new Response(null, { status: 503 }) },
+    }), /search catalog is unavailable/);
+    await assert.rejects(searchRecordings(owner!.id, "fixture", {
+      catalog: { env: { MINT_CATALOG_URL: "http://catalog.test" }, fetcher: async () => new Response("x".repeat(1_000_001)) },
+    }), /search catalog is unavailable/);
+    const song = { key: "deezer:global:song:123", title: "Another Light", artist: "Mint Fixture", album: "Browser Sessions", durationSec: null };
+    const provisionalToken = signToken("catalog-song-request", { userId: owner!.id, song }, 60000);
+    const pending = await Promise.all(Array.from({ length: 4 }, () => requestRecording(owner!.id, provisionalToken)));
+    assert.equal(new Set(pending.map((entry) => entry.trackId)).size, 1, "concurrent provisional requests share one pending track");
+    const pendingId = pending[0]!.trackId;
+    const getPending = () => db.query.tracks.findFirst({ where: eq(schema.tracks.id, pendingId) });
+    assert.equal((await getPending())?.mbRecordingId, null, "requesting catalog metadata never invents a canonical recording");
+    assert.equal((await getPending())?.catalogSongKey, song.key);
+    await assert.rejects(requestRecording(other!.id, provisionalToken), /expired/);
+    await db.update(schema.tracks).set({ stage: "failed", error: "Recording needs review" }).where(eq(schema.tracks.id, pendingId));
+    assert.equal((await requestRecording(owner!.id, provisionalToken)).stage, "queued");
+    assert.equal((await getPending())?.error, null);
+    assert.equal((await getPending())?.catalogSongKey, song.key, "retry preserves the durable identity gate");
+    const otherToken = signToken("catalog-song-request", { userId: other!.id, song }, 60000);
+    assert.equal((await requestRecording(other!.id, otherToken)).trackId, pendingId);
+    assert.equal(await db.$count(schema.userTracks, eq(schema.userTracks.trackId, pendingId)), 2);
   } finally {
     globalDb.__mintDb = previous;
     if (secret === undefined) delete process.env.MINT_SIGNING_SECRET; else process.env.MINT_SIGNING_SECRET = secret;

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { RecordingSearchItem } from "../src/lib/music-requests";
 import type { PlayerItem } from "../src/lib/player-protocol";
-import { recordingsOutsideTop, searchResponseIsCurrent, topSearchResult, uniqueExternalResults } from "../src/lib/unified-search";
+import { recordingsOutsideTop, searchResponseIsCurrent, topSearchResult, uniqueCatalogAlbums, uniqueCatalogSongs,
+  uniqueExternalResults } from "../src/lib/unified-search";
 
 const localTrack = (overrides: Partial<PlayerItem> = {}): PlayerItem => ({
   id: "local-track",
@@ -46,6 +47,24 @@ test("external results are suppressed only for a confidently matching local reco
 test("records without a matching local track remain visible", () => {
   const nonTrack: PlayerItem = { id: "artist", title: "Cafe Lights", type: "artist", artist: "The Paper Moons" };
   assert.deepEqual(uniqueExternalResults([nonTrack], [recording("external")]).map((item) => item.id), ["external"]);
+});
+
+test("catalog-only song and album results collapse provider duplicates and local copies", () => {
+  const songs = [
+    { key: "deezer:1", source: "deezer", title: "Café Lights", artist: "The Paper Moons", album: "Rooms in Blue" },
+    { key: "ytmusic:1", source: "ytmusic", title: "Cafe Lights", artist: "The Paper Moons", album: "Rooms in Blue" },
+    { key: "deezer:other-album", source: "deezer", title: "Cafe Lights", artist: "The Paper Moons", album: "Live Sessions" },
+    { key: "deezer:2", source: "deezer", title: "New Signal", artist: "The Paper Moons", album: null },
+  ].map((song) => ({ ...song, id: song.key, token: "fixture-token", existing: null, durationSec: null }));
+  assert.deepEqual(uniqueCatalogSongs([localTrack()], songs), [songs[2], songs[3]]);
+
+  const albums = [
+    { id: "deezer-album", title: "Rooms in Blue", artist: "The Paper Moons" },
+    { id: "ytmusic-album", title: "Rooms in Blue", artist: "The Paper Moons" },
+    { id: "other-album", title: "New Signals", artist: "The Paper Moons" },
+  ];
+  const localAlbum: PlayerItem = { id: "local-album", type: "album", title: "New Signals", artist: "The Paper Moons" };
+  assert.deepEqual(uniqueCatalogAlbums([localAlbum], albums), [albums[0]]);
 });
 
 test("a linked library recording wins even when catalog release or duration metadata differs", () => {

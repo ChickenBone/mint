@@ -1,6 +1,6 @@
 """Listener demand hints from a trusted Mint server, turned into bounded, prioritised crawl jobs.
 
-Demand is crawl priority only. It never writes popularity, chart signals or user identities, and
+Demand affects metadata scheduling only. It never writes popularity, chart signals or user identities, and
 every job still passes source enablement, pauses and shared host budgets when it is claimed.
 """
 
@@ -24,7 +24,7 @@ Text = Annotated[str, Field(min_length=1, max_length=200)]
 
 
 class Signal(BaseModel):
-    type: Literal["search", "artist", "album", "play"]
+    type: Literal["search", "artist", "album", "play", "recording"]
     query: Text | None = None
     title: Text | None = None
     artist: Text | None = None
@@ -91,6 +91,17 @@ def plan(settings, signal: Signal, matches) -> list[tuple]:
     """Crawl jobs for one signal. `matches(kind, title, artist)` returns existing catalog rows."""
     if signal.type == "search":
         return search_jobs(settings, searchable(signal.query), SEARCH_PRIORITY)
+    if signal.type == "recording":
+        if not settings.enabled("musicbrainz"):
+            return []
+        query = searchable(signal.title, signal.artist)
+        if not query or not signal.title or not signal.artist:
+            return []
+        rows = [row for row in matches("song", signal.title, signal.artist)
+                if row["source"] == "musicbrainz"]
+        return [("mb-search", "global", "song", query, SEARCH_PRIORITY)] + entity_jobs(
+            settings, rows, SEARCH_PRIORITY
+        )
     if signal.type == "artist":
         name = signal.artist or signal.title
         return entity_jobs(settings, matches("artist", name, None), PAGE_PRIORITY) + search_jobs(
@@ -154,14 +165,17 @@ def record(store, batch: Batch) -> int:
     with store.transaction() as conn:
         conn.execute("SET LOCAL statement_timeout='5000ms'")
         matches = matcher(conn)
-        jobs = {}
+        jobs, recording_jobs = {}, set()
         for signal in batch.signals:
             for task, country, kind, identifier, priority in plan(settings, signal, matches):
                 key = (task, country, kind, identifier)
                 jobs[key] = max(priority, jobs.get(key, 0))
+                if signal.type == "recording":
+                    recording_jobs.add(key)
         for (task, country, kind, identifier), priority in sorted(jobs.items()):
             store.enqueue(
-                conn, task, country, kind, identifier, priority, demand_priority=priority
+                conn, task, country, kind, identifier, priority, demand_priority=priority,
+                refresh_completed=(task, country, kind, identifier) in recording_jobs,
             )
         if jobs:
             store.activity(

@@ -10,8 +10,6 @@ import { youtubeScrapingAuthorized } from "@mint/core/youtube-scrape";
 import { lookupCatalogEntity, searchCatalog, type CatalogEntity, type CatalogItem, type CatalogRequestOptions, type CatalogSearch } from "@mint/core/catalog-client";
 import { albumPlayerId, artistPlayerId } from "./player-protocol";
 import type { CatalogVideo } from "./request-match";
-import { canonicalPublicUrl, getPublicReadCache, PublicProviderBusyError, publicCacheKey, publicRetryAfter,
-  type PublicReadCache } from "@mint/core/public-cache";
 
 const recording = z.object({
   id: z.uuid(), title: z.string().trim().min(1).max(1000), artist: z.string().trim().min(1).max(1000),
@@ -40,29 +38,28 @@ export interface CatalogResultRow {
 /** `items` stays for older clients; `results` adds catalog provenance and `artists` are openable artist pages. */
 export interface RecordingSearchResponse {
   items: RecordingSearchItem[]; results: CatalogResultRow[]; catalog: CatalogCoverage; artists: CatalogArtist[];
+  songs: CatalogSearchSong[]; albums: CatalogCollectionAlbum[];
 }
 export interface CatalogCollectionAlbum {
   id: string; title: string; artist: string;
   /** Canonical MusicBrainz release-group ID, never inferred from the album name. */
   verifiedReleaseGroupId?: string;
 }
+export interface CatalogSearchSong extends RecordingSearchItem { key: string; source: string }
+const catalogSongRecording = recording.omit({ id: true }).extend({
+  key: z.string().min(1).max(150).regex(/^[^\s/?#]+$/),
+});
+
+export function readRequestCatalogSong(userId: string, token: string) {
+  const raw = verifyToken<{ userId: string; song: unknown }>("catalog-song-request", token);
+  if (!raw || raw.userId !== userId) throw new MusicError("This search result expired. Search for the song again.", 400);
+  return catalogSongRecording.parse(raw.song);
+}
 /** `albums` are catalog albums without an explicitly identified playable library copy. */
 export interface CatalogCollectionResponse { items: RecordingSearchItem[]; albums: CatalogCollectionAlbum[]; catalog: CatalogCoverage }
-interface RecordingSearchOptions { signal?: AbortSignal; mirrorUrl?: string; cache?: boolean; cacheStore?: PublicReadCache }
-const catalogResponse = z.object({
-  error: z.never().optional(),
-  recordings: z.array(z.object({
-    id: z.uuid(), title: z.string().trim().min(1).max(1000),
-    length: z.number().finite().nonnegative().nullish(),
-    video: z.boolean().optional(), disambiguation: z.string().optional(),
-    score: z.union([z.number().finite(), z.string().min(1).refine((value) => Number.isFinite(Number(value)))]).optional(),
-    "artist-credit": z.array(z.object({ name: z.string().trim().min(1).max(1000) })).min(1).max(100),
-    releases: z.array(z.object({ title: z.string().max(1000) })).max(100).optional(),
-    isrcs: z.array(z.string().max(100)).max(100).optional(),
-  })).max(10),
-});
+interface RecordingSearchOptions { signal?: AbortSignal; catalog?: CatalogRequestOptions }
 const normalize = (value: string) => value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-const sameRecordingMetadata = (track: { title: string; artist: string; durationSec: number | null }, item: RequestRecording) =>
+const sameRecordingMetadata = (track: { title: string; artist: string; durationSec: number | null }, item: Pick<RequestRecording, "title" | "artist" | "durationSec">) =>
   normalize(track.title) === normalize(item.title) && normalize(track.artist) === normalize(item.artist) &&
   (!track.durationSec || !item.durationSec || Math.abs(track.durationSec - item.durationSec) <= 2.5);
 export function youtubeSource(value?: string) {
@@ -73,114 +70,6 @@ export function youtubeSource(value?: string) {
   const id = url.hostname === "youtu.be" ? url.pathname.slice(1) : ["youtube.com", "www.youtube.com", "music.youtube.com"].includes(url.hostname) && url.pathname === "/watch" ? url.searchParams.get("v") : null;
   if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) throw new MusicError("Use a YouTube video link, not a playlist or channel.");
   return id;
-}
-async function fetchRecordingMetadata(url: URL, fetcher: typeof fetch, signal: AbortSignal): Promise<RequestRecording[]> {
-  signal.throwIfAborted();
-  const response = await fetcher(url, {
-    headers: { "user-agent": process.env.MUSICBRAINZ_USER_AGENT ?? "Mint/3.5 ( https://github.com/ChickenBone/mint )", accept: "application/json" },
-    signal, redirect: "error",
-  });
-  if (signal.aborted) {
-    await response.body?.cancel();
-    signal.throwIfAborted();
-  }
-  if (!response.ok) {
-    await response.body?.cancel();
-    if (response.status === 429 || response.status === 503 || response.headers.has("retry-after"))
-      throw new PublicProviderBusyError("MusicBrainz", publicRetryAfter(response.headers.get("retry-after")));
-    throw new MusicError(response.status === 429 || response.status === 503 ? "MusicBrainz is busy. Wait a few seconds and search again." : "The recording catalog could not be reached. Try again.", 503);
-  }
-  const reader = response.body?.getReader();
-  if (!reader) throw new MusicError("The recording catalog returned an empty response.", 503);
-  const chunks: Uint8Array[] = []; let bytes = 0;
-  const cancel = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener("abort", cancel, { once: true });
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const { value, done } = await reader.read();
-      signal.throwIfAborted();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > 1_000_000) {
-        await reader.cancel();
-        throw new MusicError("The recording catalog response was too large.", 503);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    reader.releaseLock();
-  }
-  const raw = catalogResponse.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-  return raw.recordings.filter((item) => item.video !== true &&
-    sameRecordingVersion(item.title, `${item.title} ${item.disambiguation ?? ""}`)).map((item) => recording.parse({
-    id: item.id, title: item.title, artist: item["artist-credit"].map((credit) => credit.name).join(" / "),
-    album: item.releases?.[0]?.title ?? null, durationSec: item.length ? Math.round(item.length / 1000) : null,
-    isrcs: item.isrcs?.map((isrc) => isrc.replaceAll("-", "").toUpperCase()),
-  }));
-}
-
-function mirrorRecordingUrl(publicUrl: URL, mirror: string): URL | null {
-  if (!mirror || publicUrl.origin !== "https://musicbrainz.org" || publicUrl.pathname !== "/ws/2/recording") return null;
-  try {
-    const base = new URL(mirror);
-    if (!["http:", "https:"].includes(base.protocol) || base.origin === publicUrl.origin ||
-      base.username || base.password || base.search || base.hash || base.pathname.replace(/\/+$/, "") !== "/ws/2") return null;
-    base.pathname = "/ws/2/recording";
-    base.search = publicUrl.search;
-    return base;
-  } catch { return null; }
-}
-
-/** Cache only bounded public metadata; local status and account-bound tokens are always fresh. */
-export async function searchRecordingMetadata(query: string, fetcher: typeof fetch = fetch, isrc?: string | null, options: RecordingSearchOptions = {}): Promise<RequestRecording[]> {
-  query = z.string().trim().min(2).max(100).parse(query);
-  options.signal?.throwIfAborted();
-  const escaped = query.replace(/(["\\+\-!(){}[\]^~*?:/]|&&|\|\|)/g, "\\$1");
-  const url = new URL("https://musicbrainz.org/ws/2/recording");
-  const identifier = isrc?.replaceAll("-", "").toUpperCase();
-  url.search = new URLSearchParams({ query: identifier && /^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(identifier) ? `isrc:${identifier}` : escaped, fmt: "json", limit: "10" }).toString();
-  const mirror = options.mirrorUrl ?? process.env.MUSICBRAINZ_MIRROR_URL?.trim() ?? "";
-  const mirrorUrl = mirrorRecordingUrl(url, mirror);
-  const load = async (signal: AbortSignal): Promise<RequestRecording[]> => {
-    if (mirrorUrl) {
-      try {
-        return await fetchRecordingMetadata(mirrorUrl, fetcher, AbortSignal.any([signal, AbortSignal.timeout(3000)]));
-      } catch {
-        signal.throwIfAborted();
-        console.error("Recording catalog mirror unavailable or invalid; trying the public catalog");
-      }
-    }
-    return fetchRecordingMetadata(url, fetcher, signal);
-  };
-  try {
-    if (options.cache ?? (fetcher === fetch || !!options.cacheStore)) {
-      const cached = await (options.cacheStore ?? getPublicReadCache()).read({
-        provider: "MusicBrainz", key: publicCacheKey("MusicBrainz", "recording-search-audio-v2",
-          [canonicalPublicUrl(url), mirrorUrl ? canonicalPublicUrl(mirrorUrl) : null]),
-        freshSeconds: 3600, keepSeconds: 86400, negativeSeconds: 300, spacingSeconds: 2,
-        maxBytes: 1_000_000, validate: (value) => z.array(recording).max(10).parse(value),
-        negative: (value) => !value.length, signal: options.signal, timeoutMs: 10_000, load,
-      });
-      if (cached.stale) console.error("Recording catalog refresh unavailable; using validated cached public metadata", { ageSeconds: cached.ageSeconds });
-      return cached.value;
-    }
-    const deadline = AbortSignal.timeout(10_000);
-    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
-    const items = await load(signal);
-    signal.throwIfAborted();
-    return items;
-  } catch (error) {
-    options.signal?.throwIfAborted();
-    if (error instanceof PublicProviderBusyError) throw new MusicError("MusicBrainz is busy. Wait before searching again.", 503);
-    if (error instanceof MusicError) throw error;
-    throw new MusicError("The recording catalog could not be reached or returned an invalid response. Try again.", 503);
-  }
-}
-
-export async function searchRecordings(userId: string, query: string, fetcher: typeof fetch = fetch, isrc?: string | null, options: RecordingSearchOptions = {}): Promise<RecordingSearchItem[]> {
-  return withRequestState(userId, await searchRecordingMetadata(query, fetcher, isrc, options), options);
 }
 async function withRequestState(userId: string, items: RequestRecording[], options: RecordingSearchOptions): Promise<RecordingSearchItem[]> {
   options.signal?.throwIfAborted();
@@ -198,6 +87,12 @@ async function withRequestState(userId: string, items: RequestRecording[], optio
       token: signToken("music-request", { userId, recording: item }, 15 * 60_000) };
   });
 }
+/** Recording metadata search is catalog-only; a catalog outage is not an empty result or upstream fallback. */
+export async function searchRecordings(userId: string, query: string, options: RecordingSearchOptions = {}): Promise<RecordingSearchItem[]> {
+  const items = await catalogRecordingMetadata(query, options);
+  if (items === null) throw new MusicError("The search catalog is unavailable or not configured. Try again.", 503);
+  return withRequestState(userId, items, options);
+}
 export function readRequestRecording(userId: string, token: string) {
   const raw = verifyToken<{ userId: string; recording: unknown }>("music-request", token);
   if (!raw || raw.userId !== userId) throw new MusicError("This search result expired. Search for the song again.", 400);
@@ -209,6 +104,9 @@ export async function requestRecording(userId: string, token: string, source?: s
   const sourceReader = typeof sourceReaderOrSearchRequestId === "function" ? sourceReaderOrSearchRequestId :
     typeof sourceReaderOverride === "function" ? sourceReaderOverride :
     async (userId: string, videoId: string) => (await import("./youtube-search")).linkedYouTubeVideo(userId, videoId);
+  if (verifyToken("catalog-song-request", token)) {
+    return requestCatalogSong(userId, token, source, sourceReader);
+  }
   const item = readRequestRecording(userId, token), videoId = youtubeSource(source);
   if (videoId) {
     const video = await sourceReader(userId, videoId);
@@ -235,6 +133,7 @@ export async function requestRecording(userId: string, token: string, source?: s
         track = existing;
       }
     }
+
     if (track && existingTrackId && track.id !== existingTrackId) {
       await tx.delete(schema.tracks).where(and(eq(schema.tracks.id, existingTrackId), sql`${schema.tracks.filePath} is null`));
     }
@@ -263,8 +162,49 @@ export async function requestRecording(userId: string, token: string, source?: s
   });
 }
 
-/** Requestable MusicBrainz recordings from the catalog graph, or null when the graph cannot answer. */
-export async function catalogRecordingMetadata(query: string, options: RecordingSearchOptions & { catalog?: CatalogRequestOptions } = {}): Promise<RequestRecording[] | null> {
+async function requestCatalogSong(userId: string, token: string, source: string | undefined,
+  sourceReader: (userId: string, videoId: string) => Promise<CatalogVideo | null>) {
+  const item = readRequestCatalogSong(userId, token), videoId = youtubeSource(source);
+  if (videoId) {
+    const video = await sourceReader(userId, videoId);
+    if (!video || audioSourceRejection(item, video, "member")) {
+      throw new MusicError("Pinned source metadata is unavailable or does not identify safe audio for this song. No substitute was selected.", 409);
+    }
+  }
+  return getDb().transaction(async (tx) => {
+    if (videoId) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`video:${videoId}`}, 783))`);
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`catalog:${item.key}`}, 783))`);
+    const [existing] = await tx.select().from(schema.tracks).where(eq(schema.tracks.catalogSongKey, item.key)).limit(1).for("update");
+    let track = existing;
+    if (track && (!sameRecordingMetadata(track, item) || (track.album && item.album && normalize(track.album) !== normalize(item.album)))) {
+      throw new MusicError("This song's catalog metadata changed. Review its recording before retrying.", 409);
+    }
+    if (videoId) {
+      const [owner] = await tx.select({ id: schema.tracks.id }).from(schema.tracks).where(eq(schema.tracks.youtubeVideoId, videoId)).limit(1);
+      if (owner && owner.id !== track?.id) throw new MusicError("That video is already used by another library entry. Choose its existing song.", 409);
+      if (track?.youtubeVideoId && track.youtubeVideoId !== videoId) throw new MusicError("This song already has a pinned source. Review it before changing the source.", 409);
+      if (track && !track.youtubeVideoId && !["queued", "failed"].includes(track.stage)) {
+        throw new MusicError("This import is already running. Wait for it before choosing a source; no substitute was selected.", 409);
+      }
+    }
+    if (!track) [track] = await tx.insert(schema.tracks).values({
+      catalogSongKey: item.key, title: item.title, artist: item.artist, album: item.album,
+      durationSec: item.durationSec, youtubeVideoId: videoId, detail: "Requested from search",
+    }).returning();
+    else if (track.stage === "failed") [track] = await tx.update(schema.tracks).set({
+      stage: "queued", progress: 0, error: null, detail: "Requested again from search", youtubeVideoId: videoId ?? track.youtubeVideoId,
+    }).where(eq(schema.tracks.id, track.id)).returning();
+    else if (videoId && !track.youtubeVideoId && track.stage === "queued") [track] = await tx.update(schema.tracks).set({
+      youtubeVideoId: videoId,
+    }).where(eq(schema.tracks.id, track.id)).returning();
+    if (!track) throw new Error("The requested song was not stored.");
+    await tx.insert(schema.userTracks).values({ userId, trackId: track.id, origin: "request" }).onConflictDoNothing();
+    return { trackId: track.id, stage: track.stage, needsQueue: track.stage === "queued" };
+  });
+}
+
+/** Requestable recordings from the metadata catalog, or null when it cannot answer. */
+export async function catalogRecordingMetadata(query: string, options: RecordingSearchOptions = {}): Promise<RequestRecording[] | null> {
   return (await catalogRecordingGroups(query, options))?.map((group) => group[0]!) ?? null;
 }
 
@@ -357,7 +297,6 @@ export async function catalogRecordingGroups(query: string, options: CatalogGrou
 }
 
 interface CatalogGroupOptions extends RecordingSearchOptions {
-  catalog?: CatalogRequestOptions;
   /** Catalog rows to request (the service caps this at 50) and identified songs to look up. */
   searchLimit?: number; songLimit?: number; groupLimit?: number;
   accept?: (item: CatalogItem) => boolean;
@@ -409,25 +348,50 @@ function preferredVersion(group: RecordingSearchItem[]) {
     group.find((item) => item.existing?.stage !== "failed") ?? group[0]!;
 }
 
-/** The catalog graph answers search; public MusicBrainz is only a fallback, so its cooldown never blocks catalog results. */
-export async function searchCatalogRecordings(userId: string, query: string, options: RecordingSearchOptions & { catalog?: CatalogRequestOptions; fetcher?: typeof fetch } = {}): Promise<RecordingSearchResponse> {
-  const [{ found, groups }, artists] = await Promise.all([catalogRecordingSearch(query, options), catalogArtists(query, options)]);
+/** Listener and request search use the metadata catalog; upstream providers are never queried as fallbacks. */
+export async function searchCatalogRecordings(userId: string, query: string, options: RecordingSearchOptions = {}): Promise<RecordingSearchResponse> {
+  const [{ found, groups }, artists, albums] = await Promise.all([
+    catalogRecordingSearch(query, { ...options, groupLimit: 20 }), catalogArtists(query, options), catalogAlbums(query, options),
+  ]);
   const coverage = catalogCoverage(found);
   if (groups?.length) {
     const flat = await withRequestState(userId, groups.flat(), options);
     let offset = 0;
     const items = groups.map((group) => preferredVersion(flat.slice(offset, offset += group.length)));
     const sources = found.status === "ok" || found.status === "lexical-only" ? found.items : [];
-    return { items, artists, catalog: coverage, results: items.map((item) => catalogResult(item, sources)) };
+    return { items, artists, albums, songs: await catalogSearchSongs(userId, found, items), catalog: coverage,
+      results: items.map((item) => catalogResult(item, sources)) };
   }
-  try {
-    const items = await searchRecordings(userId, query, options.fetcher ?? fetch, undefined, options);
-    return { items, artists, results: items.map((item) => catalogResult(item, [])),
-      catalog: { status: "ok", mode: null, relevance: items.length ? "matched" : "empty", hasMore: false, retryAfterSeconds: null } };
-  } catch (error) {
-    if (groups && error instanceof MusicError) return { items: [], results: [], artists, catalog: coverage };
-    throw error;
+  return { items: [], results: [], artists, albums, songs: await catalogSearchSongs(userId, found, []), catalog: coverage };
+}
+
+async function catalogSearchSongs(userId: string, found: CatalogSearch, requestable: RecordingSearchItem[]): Promise<CatalogSearchSong[]> {
+  if (found.status !== "ok" && found.status !== "lexical-only") return [];
+  const identity = (title: string, artist: string, album: string | null) =>
+    `${normalize(title)}\0${normalize(artist)}\0${normalize(album ?? "")}`;
+  const seen = new Set(requestable.map((item) => identity(item.title, item.artist, item.album)));
+  const songs: CatalogEntity[] = [];
+  for (const item of found.items) {
+    if (item.kind !== "song" || item.musicBrainzRecordingId) continue;
+    const key = identity(item.title, item.artist, item.album);
+    if (!item.title.trim() || !item.artist.trim() || seen.has(key)) continue;
+    seen.add(key);
+    songs.push(item);
+    if (songs.length === 20) break;
   }
+  const existing = songs.length ? await getDb().select({
+    id: schema.tracks.id, key: schema.tracks.catalogSongKey, recordingId: schema.tracks.mbRecordingId,
+    stage: schema.tracks.stage, error: schema.tracks.error, detail: schema.tracks.detail,
+    playable: sql<boolean>`(${PLAYABLE}) is true`,
+  }).from(schema.tracks).where(inArray(schema.tracks.catalogSongKey, songs.map((song) => song.key))).limit(20) : [];
+  return songs.map((item) => {
+    const song = { key: item.key, title: item.title, artist: item.artist, album: item.album, durationSec: null };
+    const track = existing.find((track) => track.key === item.key);
+    return { ...song, id: item.key, source: item.source,
+      token: signToken("catalog-song-request", { userId, song }, 15 * 60_000),
+      existing: track ? { id: track.id, recordingId: track.recordingId, stage: track.stage,
+        error: track.error, detail: track.detail, playable: track.playable } : null };
+  });
 }
 
 function catalogCoverage(found: CatalogSearch): CatalogCoverage {
@@ -459,6 +423,30 @@ async function catalogArtists(query: string, options: CatalogGroupOptions): Prom
     return found.items.filter((item) => item.kind === "artist" && item.matched && item.title.trim() &&
       !seen.has(normalize(item.title)) && seen.add(normalize(item.title)))
       .slice(0, 8).map((item) => ({ id: artistPlayerId(item.title.trim()), name: item.title.trim() }));
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    void error;
+    return [];
+  }
+}
+
+async function catalogAlbums(query: string, options: CatalogGroupOptions): Promise<CatalogCollectionAlbum[]> {
+  try {
+    const found = await searchCatalog(query, { ...options.catalog, signal: options.signal, kind: "album", limit: 30,
+      timeoutMs: options.catalog?.timeoutMs ?? 3_000 });
+    if (found.status !== "ok" && found.status !== "lexical-only") return [];
+    const seen = new Set<string>();
+    return found.items.filter((item) => {
+      if (item.kind !== "album" || !item.title.trim() || !item.artist.trim()) return false;
+      const identity = `${normalize(item.title)}\0${normalize(item.artist)}`;
+      if (seen.has(identity)) return false;
+      seen.add(identity);
+      return true;
+    }).slice(0, 20).map((item) => {
+      const album = catalogAlbum(item);
+      return { id: albumPlayerId(album.artist, album.title), title: album.title, artist: album.artist,
+        ...(album.verifiedReleaseGroupId ? { verifiedReleaseGroupId: album.verifiedReleaseGroupId } : {}) };
+    });
   } catch (error) {
     options.signal?.throwIfAborted();
     void error;

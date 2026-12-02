@@ -132,6 +132,8 @@ export const tracks = pgTable(
     year: integer("year"),
     durationSec: integer("duration_sec"),
     mbRecordingId: text("mb_recording_id"),
+    /** Explicit catalog import intent; unresolved requests cannot enter source acquisition. */
+    catalogSongKey: text("catalog_song_key"),
     mbReleaseGroupId: text("mb_release_group_id"),
     mbArtistId: text("mb_artist_id"),
     source: sourceEnum("source"),
@@ -180,6 +182,7 @@ export const tracks = pgTable(
     index("tracks_artist_idx").on(t.artist),
     index("tracks_chart_identity_idx").on(sql`mint_search_text(${t.artist})`, sql`mint_search_text(${t.title})`),
     index("tracks_recording_idx").on(t.mbRecordingId).where(sql`${t.mbRecordingId} is not null`),
+    uniqueIndex("tracks_catalog_song_idx").on(t.catalogSongKey),
   ],
 );
 

@@ -39,7 +39,7 @@
 - **Imported by:** [`acquisition`](acquisition.md), [`analysis`](analysis.md), [`collections`](collections.md), [`devices`](devices.md), [`library`](library.md), [`mobile-contracts`](mobile-contracts.md), [`playback`](playback.md), [`providers`](providers.md), [`realtime`](realtime.md), [`web-shell`](web-shell.md), [`workers`](workers.md)
 - **Live detail:** `npm run agents -- map platform` (exports, line counts, cross-domain import edges).
 
-### Owned files (47)
+### Owned files (48)
 
 - `./` `package.json`, `tsconfig.base.json`
 - `apps/web/` `eslint.config.mjs`, `next-env.d.ts`, `next.config.ts`, `package.json`, `postcss.config.mjs`, `tsconfig.json`
@@ -48,7 +48,7 @@
 - `apps/worker/src/` `config.ts`, `files.ts`, `http.ts`, `index.ts`, `log.ts`, `queues.ts`
 - `apps/worker/src/jobs/` `maintenance.ts`
 - `packages/core/` `drizzle.config.ts`, `package.json`, `tsconfig.json`
-- `packages/core/migrations/` `0000_init.sql`, `0015_issue_reports.sql`, `0016_matching_settings.sql`, `0017_openai_matching.sql`, `0018_search_requests.sql`, `0019_source_choices.sql`
+- `packages/core/migrations/` `0000_init.sql`, `0015_issue_reports.sql`, `0016_matching_settings.sql`, `0017_openai_matching.sql`, `0018_search_requests.sql`, `0019_source_choices.sql`, `0021_catalog_song_requests.sql`
 - `packages/core/src/` `catalog-client.test.ts`, `catalog-client.ts`, `crypto.ts`, `env.ts`, `index.ts`, `matching.ts`, `public-cache-fixture.ts`, `public-cache.test.ts`, `public-cache.ts`, `queues.ts`, `redis.ts`, `youtube-pace.test.ts`, `youtube-pace.ts`
 - `packages/core/src/db/` `index.ts`, `matching.ts`, `migrate-cli.ts`, `migrate.ts`, `schema.ts`
 

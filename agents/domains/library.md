@@ -10,6 +10,7 @@
 ## Invariants
 
 - Never render or hydrate the whole library. Catalog windows are bounded. Search tolerates reordered words, prefixes, accents and conservative typos without exact titles.
+- Search beyond the local library uses Mint's required metadata catalog. Never query MusicBrainz directly or fall back to it when catalog search is empty, unavailable or unconfigured; report catalog outages distinctly from no matches.
 - Artwork order: Plex album art (album/parent thumb) first, then saved public art, Cover Art Archive and YouTube thumbnails. Artist portraits use Plex `grandparentThumb` only (`?variant=artist`); otherwise show the neutral tile, never an album mosaic.
 - Plex tokens and URLs never reach browsers. Fetches have byte and time bounds, validated redirects, safe raster content, coalescing, cooldowns and bounded caches.
 - Stored public artwork URLs remain fallback metadata. Never overwrite them with proxy paths. Album cards group by album identity.

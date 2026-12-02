@@ -264,6 +264,7 @@ test("web requests verify automatic scraped choices and try another eligible sou
     import {mock} from "node:test";
     import * as database from "@mint/core/db";
     process.env.YOUTUBE_SCRAPE_AUTHORIZED="true";
+    process.env.MINT_CATALOG_URL="http://catalog.test";
     const first={...${JSON.stringify(audio)},viewCount:200};
     const second={...first,id:"audio000002",viewCount:100,rank:1};
     const checked=[],inserted=[];
@@ -276,7 +277,6 @@ test("web requests verify automatic scraped choices and try another eligible sou
       })})};
     mock.module("@mint/core/db",{namedExports:{...database,getDb:()=>({transaction:async fn=>fn(tx)})}});
     mock.module("@mint/core/matching-db",{namedExports:{getMatchingDecision:async()=>({enabled:false,apiKey:null})}});
-    mock.module(new URL("./src/lib/music-requests.ts",import.meta.url),{namedExports:{youtubeSource:source=>source?first.id:null}});
     mock.module(new URL("./src/lib/youtube-search.ts",import.meta.url),{namedExports:{
       searchLinkedYouTube:async()=>changedMetadata?[first]:alreadyVerified?[{...second,watchVerified:true}]:[first,second],
       linkedYouTubeVideo:async(_user,id)=>{
@@ -285,10 +285,13 @@ test("web requests verify automatic scraped choices and try another eligible sou
       }
     }});
     globalThis.fetch=async()=>{throw new Error("No live provider access permitted");};
-    const fetcher=async()=>Response.json({recordings:changedMetadata?[{
-      id:"11111111-1111-4111-8111-111111111111",title:"First Light",length:181000,
-      "artist-credit":[{name:"Mint Fixture"}]
-    }]:[]});
+    const row={key:"musicbrainz:global:song:11111111-1111-4111-8111-111111111111",source:"musicbrainz",kind:"song",
+      provider_id:"11111111-1111-4111-8111-111111111111",title:"First Light",artist:"Mint Fixture",album:null};
+    const fetcher=async input=>{
+      const url=new URL(String(input));
+      if(url.pathname==="/v1/search")return Response.json({mode:"hybrid",results:changedMetadata?[row]:[]});
+      return Response.json({entity:row,annotations:{duration_ms:181000},edges:[]});
+    };
     const {resolveAndRequest}=await import("./src/lib/resolve-request.ts");
     assert.equal((await resolveAndRequest("member",${JSON.stringify(query)},undefined,fetcher)).trackId,"fixture");
     assert.deepEqual(checked,[first.id,second.id]);
@@ -324,6 +327,7 @@ test("web request orchestration survives catalog outage only with independent sa
     import assert from "node:assert/strict";
     import {mock} from "node:test";
     import * as database from "@mint/core/db";
+    process.env.MINT_CATALOG_URL="http://catalog.test";
     let source=${JSON.stringify(audio)},writes=0,catalog="down";
     const tx={execute:async()=>{},
       select:()=>({from:()=>({where:()=>({limit:()=>({for:async()=>[]}),orderBy:()=>({limit:()=>({for:async()=>[]})})})})}),
@@ -333,22 +337,26 @@ test("web request orchestration survives catalog outage only with independent sa
       })})};
     mock.module("@mint/core/db",{namedExports:{...database,getDb:()=>({transaction:async fn=>fn(tx)})}});
     mock.module("@mint/core/matching-db",{namedExports:{getMatchingDecision:async()=>({enabled:false,apiKey:null})}});
-    mock.module(new URL("./src/lib/music-requests.ts",import.meta.url),{namedExports:{youtubeSource:()=>null}});
     mock.module(new URL("./src/lib/youtube-search.ts",import.meta.url),{namedExports:{
       searchLinkedYouTube:async()=>[source],linkedYouTubeVideo:async()=>source
     }});
     globalThis.fetch=async()=>{throw new Error("No live provider access permitted");};
+    const row={key:"musicbrainz:global:song:11111111-1111-4111-8111-111111111111",source:"musicbrainz",kind:"song",
+      provider_id:"11111111-1111-4111-8111-111111111111",title:"First Light",artist:"Mint Fixture",album:null};
     const {resolveAndRequest}=await import("./src/lib/resolve-request.ts");
     let lookups=0;
-    const fetcher=async()=>{
-      lookups++;
-      if(catalog==="late"&&lookups===1)return Response.json({recordings:[]});
+    const fetcher=async input=>{
+      const url=new URL(String(input));
+      if(url.pathname==="/v1/search"){
+        lookups++;
+        if(catalog==="down"||(catalog==="late"&&lookups>1))return new Response("unavailable",{status:503});
+        if(catalog==="late")return Response.json({mode:"hybrid",results:[]});
+        if(catalog==="malformed")return Response.json({invalid:true});
+        return Response.json({mode:"hybrid",results:[row]});
+      }
       if(catalog==="down"||catalog==="late")return new Response("unavailable",{status:503});
       if(catalog==="malformed")return Response.json({invalid:true});
-      return Response.json({recordings:[{
-        id:"11111111-1111-4111-8111-111111111111",title:"First Light",length:181000,video:true,
-        "artist-credit":[{name:"Mint Fixture"}]
-      }]});
+      return Response.json({entity:row,annotations:catalog==="video-only"?{}:{duration_ms:181000},edges:[]});
     };
     assert.equal((await resolveAndRequest("member",${JSON.stringify(query)},undefined,fetcher)).trackId,"fixture");
     assert.equal(writes,1,"independent official audio can progress without catalog service");
@@ -364,7 +372,7 @@ test("web request orchestration survives catalog outage only with independent sa
     }
     catalog="video-only";
     await assert.rejects(resolveAndRequest("member",${JSON.stringify(query)},undefined,fetcher),
-      /missing length evidence/,"video:true catalog length cannot authorize a lyric source");
+      /missing length evidence/,"catalog metadata without a duration cannot authorize a lyric source");
     assert.equal(writes,1,"unconfirmed sources never queue success-shaped requests");
   `], { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: "pipe" });
 });

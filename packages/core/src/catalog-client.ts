@@ -5,7 +5,7 @@ import { z } from "zod";
  * Browsers and the native app never call the catalog; Mint's own API does, so catalog rows never
  * create tracks, ownership or acquisition work and an outage never blocks the local library.
  * Reads are allowlisted, including read-only recording reconciliation (a POST that never writes); the only write is
- * anonymous, best-effort crawl demand (`noteCatalogDemand`).
+ * anonymous crawl demand (`noteCatalogDemand` and background recording enrichment).
  */
 export const CATALOG_URL_ENV = "MINT_CATALOG_URL";
 export const CATALOG_DEMAND_TOKEN_ENV = "CATALOG_DEMAND_TOKEN";
@@ -58,6 +58,13 @@ export interface CatalogItem extends CatalogEntity {
 export type CatalogRelevance = "matched" | "related-only" | "empty";
 export type CatalogUnavailable = { status: "unavailable"; reason: CatalogFailure; retryAfterSeconds: number | null };
 export type CatalogNotConfigured = { status: "not_configured" };
+export interface CatalogMusicBrainzAnnotations {
+  disambiguation?: string;
+  video?: boolean;
+  primaryType?: string;
+  secondaryTypes?: string[];
+  aliases?: string[];
+}
 export type CatalogSearch =
   | CatalogNotConfigured
   | CatalogUnavailable
@@ -75,6 +82,7 @@ export type CatalogLookup =
   | CatalogUnavailable
   | { status: "not_found" }
   | { status: "ok"; entity: CatalogEntity; durationSec: number | null; artistKeys: string[]; albumKeys: string[];
+    musicBrainz?: CatalogMusicBrainzAnnotations;
     /** Songs that list this album; empty for other kinds. Bounded by the service's edge cap. */
     songKeys: string[] };
 
@@ -133,6 +141,14 @@ const lookupSchema = z.object({
   annotations: z.record(z.string(), z.unknown()).nullish(),
   edges: z.array(z.unknown()).max(101).nullish(),
 });
+const musicBrainzAnnotationsSchema = z.object({
+  disambiguation: z.string().max(1000).nullish(),
+  video: z.boolean().nullish(),
+  primary_type: z.string().max(100).nullish(),
+  secondary_types: z.array(z.string().max(100)).max(100).nullish(),
+  aliases: z.array(z.string().max(1000)).max(100).nullish(),
+  aliases_truncated: z.boolean().optional(),
+}).passthrough();
 const edgeSchema = z.object({ source: z.string().max(150), target: z.string().min(1).max(150), relation: z.string().max(50) });
 
 const clean = (value: string | null | undefined) => (value ?? "").replace(/\s+/g, " ").trim();
@@ -212,13 +228,14 @@ async function readBounded(response: Response, signal: AbortSignal, limit: numbe
 type CatalogFetchInit = RequestInit & { cache: "no-store" };
 
 /** Allowlisted catalog read. Returns undefined only for a 404 the caller said it expects. `query` is a read-only POST body. */
-async function getJson(url: URL, options: CatalogRequestOptions, expectNotFound = false, query?: unknown): Promise<unknown> {
+async function getJson(url: URL, options: CatalogRequestOptions, expectNotFound = false, query?: unknown, authorization?: string): Promise<unknown> {
   const caller = options.signal;
   const signal = AbortSignal.any([...(caller ? [caller] : []), AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS)]);
   try {
     const init: CatalogFetchInit = query === undefined
       ? { headers: { accept: "application/json" }, redirect: "error", cache: "no-store", signal }
-      : { method: "POST", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify(query),
+      : { method: "POST", headers: { accept: "application/json", "content-type": "application/json",
+        ...(authorization ? { authorization } : {}) }, body: JSON.stringify(query),
         redirect: "error", cache: "no-store", signal };
     const response = await (options.fetcher ?? fetch)(url, init);
     if (response.status === 404 && expectNotFound) {
@@ -227,11 +244,11 @@ async function getJson(url: URL, options: CatalogRequestOptions, expectNotFound 
     }
     if (!response.ok) {
       const detail = await readBounded(response, signal, 4_096).catch(() => "");
-      if (response.status === 503) {
+      if (response.status === 503 || response.status === 429) {
         // Capacity limits apply to lexical searches too, so only a dependency outage may degrade to lexical.
-        throw new CatalogFailureError("busy", retryAfter(response.headers), !/capacity/i.test(detail));
+        throw new CatalogFailureError("busy", retryAfter(response.headers), response.status === 503 && !/capacity/i.test(detail));
       }
-      throw new CatalogFailureError([400, 403, 404, 422].includes(response.status) ? "misconfigured" : "unreachable");
+      throw new CatalogFailureError([400, 401, 403, 404, 422].includes(response.status) ? "misconfigured" : "unreachable");
     }
     try { return JSON.parse(await readBounded(response, signal, MAX_RESPONSE_BYTES)); }
     catch (error) {
@@ -326,6 +343,20 @@ export async function lookupCatalogEntity(key: string, options: CatalogRequestOp
     const entity = toEntity(entitySchema.parse(body.entity));
     if (!entity) throw new CatalogFailureError("invalid-response");
     const duration = body.annotations?.duration_ms;
+    let musicBrainz: CatalogMusicBrainzAnnotations | undefined;
+    if (entity.source === "musicbrainz") {
+      const parsed = musicBrainzAnnotationsSchema.safeParse(body.annotations ?? {});
+      if (!parsed.success) throw new CatalogFailureError("invalid-response");
+      const annotations = parsed.data;
+      const known: CatalogMusicBrainzAnnotations = {
+        ...(annotations.disambiguation ? { disambiguation: annotations.disambiguation } : {}),
+        ...(annotations.video !== undefined && annotations.video !== null ? { video: annotations.video } : {}),
+        ...(annotations.primary_type ? { primaryType: annotations.primary_type } : {}),
+        ...(annotations.secondary_types ? { secondaryTypes: annotations.secondary_types } : {}),
+        ...(annotations.aliases?.length ? { aliases: annotations.aliases } : {}),
+      };
+      if (Object.keys(known).length) musicBrainz = known;
+    }
     const outgoing = (relation: string) => [...new Set((body.edges ?? []).flatMap((raw) => {
       const edge = edgeSchema.safeParse(raw);
       return edge.success && edge.data.source === entity.key && edge.data.relation === relation ? [edge.data.target] : [];
@@ -339,6 +370,7 @@ export async function lookupCatalogEntity(key: string, options: CatalogRequestOp
       durationSec: typeof duration === "number" && Number.isInteger(duration) && duration > 0 && duration <= MAX_DURATION_MS
         ? Math.round(duration / 1000) || null : null,
       artistKeys: outgoing("artist"), albumKeys: outgoing("album"),
+      ...(musicBrainz ? { musicBrainz } : {}),
       songKeys: entity.kind === "album" ? incoming("album") : [],
     };
   } catch (error) {
@@ -400,6 +432,25 @@ export type CatalogDemand =
   | { type: "artist"; artist: string }
   | { type: "album"; title: string; artist?: string | null }
   | { type: "play"; title: string; artist?: string | null; count?: number };
+
+/** Background imports ask the existing crawler to enrich identity; never queries an upstream provider here. */
+export async function requestCatalogRecordingMetadata(title: string, artist: string, options: CatalogRequestOptions = {}):
+Promise<{ status: "ok"; queued: number } | CatalogNotConfigured | CatalogUnavailable> {
+  const base = endpoint(options);
+  if (!(base instanceof URL)) return base;
+  const token = (options.env ?? process.env)[CATALOG_DEMAND_TOKEN_ENV]?.trim();
+  if (!token || !/^[\x21-\x7e]{32,256}$/.test(token)) return { status: "not_configured" };
+  try {
+    const body = z.object({ queued: z.number().int().min(0).max(1000) }).parse(await getJson(
+      new URL("/v1/demand", base), options, false,
+      { signals: [{ type: "recording", title: clean(title).slice(0, 200), artist: clean(artist).slice(0, 200) }] },
+      `Bearer ${token}`,
+    ));
+    return { status: "ok", queued: body.queued };
+  } catch (error) {
+    return unavailable(error, options);
+  }
+}
 export interface CatalogDemandOptions extends Omit<CatalogRequestOptions, "signal"> {
   delayMs?: number;
   now?: () => number;

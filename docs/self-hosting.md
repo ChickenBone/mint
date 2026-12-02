@@ -19,14 +19,92 @@ Start with **one** deployment below. Both run the complete application; Vercel a
 - [Upgrades and backups](#updating-an-existing-installation)
 - [Private analysis workers](#optional-separate-analysis-machine)
 - [Architecture](#architecture)
+- [Required standalone metadata catalog and operations console](#required-standalone-metadata-catalog-and-operations-console)
 - [Services, integrations and troubleshooting](#setup-details)
 - [Optional MusicBrainz metadata mirror](#optional-musicbrainz-metadata-mirror)
-- [Optional standalone catalog connection](catalog-connection.md)
+- [Optional artist/album catalog bridge](catalog-connection.md)
 - [Optional standalone chart metadata API](#optional-standalone-chart-metadata-api)
 - [Volunteer download workers](#volunteer-workers)
 - [Development](#development) and [CI/CD](#cicd)
 
 Use only music you are authorized to download, store and share. Public pages reveal library metadata and artwork, but never provide public audio streaming.
+
+## Required standalone metadata catalog and operations console
+
+The standalone catalog in [`services/catalog`](../services/catalog/README.md) is a
+required, always-on service for complete Mint Search and saved-request metadata
+enrichment. Run it alongside Mint in development and self-hosted deployments; it
+is separate from Mint's PostgreSQL and Redis. The optional artist/album bridge
+described in [catalog-connection.md](catalog-connection.md) is a different feature.
+
+For **both host-run development and Compose**, generate one private secret for
+catalog-only import identity enrichment (listener demand hints alone are optional):
+
+```sh
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+After copying the appropriate examples, set `CATALOG_DEMAND_TOKEN` to that
+**same generated value** in both Mint's root `.env` (`.env.development.example`
+for host-run development, `.env.example` for deployment) and
+`services/catalog/.env`. Uncomment the catalog entry. Never commit either filled
+file, reuse a signing/bridge secret, or put this secret in the mobile client.
+Restart host-run Mint web/worker processes, or recreate their Compose services,
+after changes. Recreate catalog search with `compose.consumer.yml` as shown
+below: the base catalog Compose file alone does **not** forward this variable
+from `.env` into search. Mint's catalog overlay forwards it to web and worker.
+Keep MusicBrainz ingestion enabled.
+
+An explicitly requested catalog-only song may wait up to **24 elapsed hours**
+from its first identity attempt, across delayed jobs and worker retries.
+Retries start at 30 seconds and double to a 30-minute cap; a longer Retry-After
+takes precedence. The persisted attempt count survives worker restarts. No retry
+is scheduled past the 24-hour deadline, and expiry performs no catalog or audio
+lookup. Crawler pacing remains authoritative; no audio lookup starts before a
+compatible recording identity is resolved. Expiry or ambiguity requires
+review/retry rather than a guessed download.
+
+For local development, create the catalog's private Compose stack and set
+`MINT_CATALOG_URL=http://localhost:8097` in Mint's root `.env`:
+
+```sh
+docker network create --internal mint-catalog-link # once per host
+cd services/catalog
+cp .env.example .env # first setup only; preserve an existing .env
+# Set CATALOG_DEMAND_TOKEN here to the same generated secret as Mint's root .env.
+docker compose -f compose.yml -f compose.consumer.yml up --build -d
+curl http://127.0.0.1:8097/readyz
+cd ../..
+```
+
+Keep the catalog Compose project running. The search service restarts unless
+stopped; readiness may take several minutes on first start while the local
+embedding model is downloaded. Its loopback-only operations console is
+**http://localhost:8097/**. Check the console and `docker compose logs` when
+catalog search or request enrichment reports an outage.
+
+For containerized Mint deployments, create the private `mint-catalog-link`
+network once per host, start the catalog with its `compose.consumer.yml` overlay,
+and include Mint's `docker-compose.catalog.yml` overlay with the root or NAS
+Compose file. From the Mint repository root:
+
+```sh
+docker network create --internal mint-catalog-link
+cd services/catalog
+cp .env.example .env
+# Set CATALOG_DEMAND_TOKEN here and in Mint's root .env to the same generated secret.
+docker compose -f compose.yml -f compose.consumer.yml up --build -d
+cd ../..
+docker compose -f docker-compose.yml -f docker-compose.catalog.yml up -d
+curl http://127.0.0.1:8097/readyz
+```
+
+For the NAS stack, use `docker-compose.nas.yml` in place of
+`docker-compose.yml`. This keeps the read-only catalog API private; the console
+remains loopback-only. Follow the [catalog operations guide](../services/catalog/OPERATIONS.md)
+for health checks and recovery. If the catalog is temporarily unavailable, Mint
+must show an explicit unavailable state; local-library search and playback remain
+available.
 
 ### Expo consumer app and browser sign-in
 
@@ -214,8 +292,10 @@ Vercel also needs reachable PostgreSQL and Redis; the home server keeps the priv
 
 ### Optional MusicBrainz metadata mirror
 
-**Optional advanced setup, not part of Mint's default startup.** Mint continues to use
-public MusicBrainz unless the pipeline worker's `MUSICBRAINZ_MIRROR_URL` is set.
+**Optional advanced setup, not part of Mint's default startup.** The pipeline
+worker uses public MusicBrainz (or this configured mirror) for separate artist
+metadata and album-art identity workflows. Mint's standalone catalog remains the
+source for text search and acquisition identity matching.
 A real mirror is MusicBrainz's recording/artist/release **metadata database**, not
 a free song/audio collection, not complete coverage of every song, and not a cache.
 It does not replace Plex: local browsing, availability, file paths and primary
@@ -334,10 +414,12 @@ configured API base.
 
 #### Runtime behavior and verification
 
-Only worker `musicBrainzJson` consumers use this setting: recording acquisition,
-artist metadata and album-art identity matching. Web missing-music resolution
-currently still uses public MusicBrainz; Cover Art Archive, Wikidata, Wikipedia
-and ListenBrainz also remain separate public services.
+Only worker `musicBrainzJson` consumers use this setting: artist metadata and
+album-art identity matching. Recording acquisition identity matching, web
+missing-music search and chart resolution use Mint's metadata catalog, never
+direct MusicBrainz search or a provider fallback;
+Cover Art Archive, Wikidata, Wikipedia and ListenBrainz remain separate public
+services.
 
 Mirror requests preserve the query and user-agent, allow at most **3 seconds per
 attempt** (or the caller's shorter timeout), do not retry and reject redirects.
@@ -423,7 +505,7 @@ Approved members can browse songs/albums/artists/imported playlists, search, lis
 
 **Play and shuffle collections:** Music and Library have explicit Play/Shuffle actions. A filtered search plays all matching tracks, not just the loaded page; liked songs and imported playlists use member-private collections. Shuffle visits each queued item once before wrapping in repeat-all mode; previous follows the shuffled order. Queue entries have distinct identities even when a song is added twice. Upcoming songs can be moved earlier/later or removed, and clearing upcoming never stops the current song.
 
-**Tolerant search and requests:** indexed search accepts reordered title/artist/album words, prefixes, accents and conservative misspellings. An explicit **Request** action resolves MusicBrainz evidence and then searches YouTube for a matching source. By default, source matching and verification need the requesting member's linked Google/YouTube account and available Data API quota. Operators with YouTube's prior written permission can instead opt in to public-page metadata matching, described below. Ordinary local searches do not leave Mint. Mint queues a download only when the basic matcher, or OpenAI Decisions when enabled, is confident in one recording. An uncertain or failed match asks for an exact HTTPS YouTube audio URL instead of showing a list. A pasted URL is a strict pin, not permission to override a conflicting song, edition or music-video rejection. Metadata-only requests try configured Lidarr first; Cobalt is the fallback. Artist/title/version/duration matching may decline a source rather than download the wrong recording. Policy rejection needs a corrected request, while temporary provider failures retry. Requests remain separate from imported YouTube likes and never download Spotify audio. No recommendation or Spotify sync starts a download automatically.
+**Tolerant search and requests:** indexed search accepts reordered title/artist/album words, prefixes, accents and conservative misspellings. Search beyond the local library, explicit **Request** resolution and worker acquisition identity matching use Mint's metadata catalog; Mint never sends those searches directly to MusicBrainz or falls back to it. A catalog outage never means "no match": acquisition may continue only with independent safe-audio evidence, otherwise it retries. A request then searches YouTube for a matching source. By default, source matching and verification need the requesting member's linked Google/YouTube account and available Data API quota. Operators with YouTube's prior written permission can instead opt in to public-page metadata matching, described below. Ordinary local searches stay within Mint. Mint queues a download only when the basic matcher, or OpenAI Decisions when enabled, is confident in one recording. An uncertain or failed match asks for an exact HTTPS YouTube audio URL instead of showing a list. A pasted URL is a strict pin, not permission to override a conflicting song, edition or music-video rejection. Metadata-only requests try configured Lidarr first; Cobalt is the fallback. Artist/title/version/duration matching may decline a source rather than download the wrong recording. Policy rejection needs a corrected request, while temporary provider failures retry. Requests remain separate from imported YouTube likes and never download Spotify audio. No recommendation or Spotify sync starts a download automatically.
 
 **Optional OpenAI song matching:** open **Management → Matching**, save an OpenAI API key, and enable matching. Mint encrypts the key and sends only the requested title, artist, duration, and public candidate titles, channels, and durations to OpenAI Decisions. A full decision costs about $0.0005. Audio, account tokens, member data, and media files stay local. At request time, a disabled, missing, unavailable, or timed-out decision uses the deterministic matcher; an uncertain decision asks for a YouTube URL. During later acquisition, uncertain decisions still fall back to the deterministic matcher. Manual YouTube URLs are unchanged.
 
@@ -525,7 +607,12 @@ This offloads **Mint's measured audio analysis** (`mint-dsp-v2`), not Plex's own
 
 Preserve your own read-only music mount, Plex token, music section ID and path mapping during updates; do not copy someone else's NAS path or library ID. After recreating services, sign in, open **Library**, and play an indexed track. Navigate to Settings (or Management for an admin) and confirm playback continues. Missing tracks still need successful indexing; an update does not repair mismatched mounts. Private catalog/session/media requests require approved membership. Verify native sign-in and device playback separately after installing or updating the Expo client.
 
-Everything runs from one compose file on your server. Volunteer workers are optional extra machines. The NAS template adds `cloudflared → Caddy` as the public entry path, with no published Caddy ports. The diagram below shows the direct-hosting command-line stack; both use the same application and media boundaries.
+The Mint application stack runs from one compose file on your server; the
+required standalone catalog runs alongside it in its own Compose project.
+Volunteer workers are optional extra machines. The NAS template adds
+`cloudflared → Caddy` as the public entry path, with no published Caddy ports.
+The diagram below shows the direct-hosting command-line stack; both use the same
+application and media boundaries.
 
 - **Your server** runs the website, the WebSocket gateway, the upload hub, Postgres, Redis, and the media side: Plex, Lidarr, Cobalt and the pipeline.
 - **Volunteer workers** are anyone's machine running one Docker image. They rip YouTube audio with their own Cobalt and upload the file to your hub.
@@ -976,6 +1063,17 @@ If you distribute a private fork's worker, either publish its `mint-agent` packa
 npm ci
 docker compose -f docker-compose.dev.yml up -d        # Postgres + Redis
 cp .env.development.example .env                       # fill ENCRYPTION_KEY
+# Generate CATALOG_DEMAND_TOKEN as described in the required catalog section above.
+# Required once per host: the existing consumer overlay passes the token into search.
+docker network create --internal mint-catalog-link
+# Required catalog, in a second terminal:
+cd services/catalog
+cp .env.example .env
+# Set the same generated CATALOG_DEMAND_TOKEN in Mint's root .env and this .env.
+docker compose -f compose.yml -f compose.consumer.yml up --build -d
+curl http://127.0.0.1:8097/readyz
+cd ../..
+# .env.development.example sets MINT_CATALOG_URL=http://localhost:8097.
 npm run db:migrate
 npm run dev:worker & npm run dev:hub & npm run dev:realtime & npm run dev:web
 # a volunteer agent against your dev stack:
@@ -1107,13 +1205,15 @@ SHA are retained as `last_emergency` in the private deployment state and the
 reason is printed to the operator log. Dry runs do not persist an authorization.
 Future scheduled runs still obey the 4am Central window.
 
-**Optional standalone catalog on the guest:** run `services/catalog` as its
+**Required standalone catalog on the guest:** run `services/catalog` as its
 own Compose project (for example in a root-only `/srv/mint-catalog` with a
 private 0600 `.env`) using `compose.yml` and `compose.consumer.yml`, after
 `docker network create --internal mint-catalog-link`. The catalog image builds
-locally and does not auto-update with Mint. Connect Mint by adding the
+locally and does not auto-update with Mint, so keep its release aligned with Mint
+and monitor its readiness. Start it before enabling Mint Search. Connect Mint by adding the
 [catalog overlay](../docker-compose.catalog.yml)'s web/worker
-`MINT_CATALOG_URL`, optional `CATALOG_DEMAND_TOKEN` and `mint-catalog-link`
+`MINT_CATALOG_URL`, `CATALOG_DEMAND_TOKEN` (required for catalog-only import
+identity enrichment; optional for listener hints) and `mint-catalog-link`
 network (declared `external`) to `/srv/mint/compose.vm.yml`. Adding a network
 is a topology change: the updater fails closed until an operator records the
 same external network definition in the private `base-state.json`, then
