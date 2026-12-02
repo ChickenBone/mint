@@ -14,7 +14,7 @@ from catalog.model import Entity, chart_weight, entity_key
 from catalog.providers import HOSTS, SOURCES, lookup_task, task_source
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 DEMAND_FLOOR = 75
 BULK_JOB_SQL = """(task IN ('mb-albums','mb-songs','mb-releases','mb-release','deezer-albums',
     'deezer-tracks','audius-tracks','ytm-artist','ytm-album','ytm-playlist','discogs-albums',
@@ -65,6 +65,10 @@ class Store:
                     from catalog.identity import rebuild_artists
 
                     rebuild_artists(conn)
+                if target == 12:
+                    from catalog.identity import rebuild_songs
+
+                    rebuild_songs(conn)
             for host in sorted({*HOSTS.values(), "rss.marketingtools.apple.com"}):
                 conn.execute(
                     "INSERT INTO host_budgets(host) VALUES (%s) ON CONFLICT DO NOTHING", (host,)
@@ -345,6 +349,10 @@ class Store:
                 from catalog.identity import link_artist
 
                 link_artist(conn, key, source, kind, identifier)
+            elif kind == "song":
+                from catalog.identity import link_song
+
+                link_song(conn, key, source, kind, identifier)
             if schedule and source in SOURCES and self.settings.enabled(source):
                 self.enqueue(conn, lookup_task(source, kind), "global", kind, identifier, 5)
 

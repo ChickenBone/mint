@@ -40,7 +40,7 @@
   Same names never prove equivalence; conflicting same-provider IDs stay apart.
   Raw records/vectors and graph identities remain source-scoped. Search groups
   artists after revision fencing and before limits, with provider attribution
-  and a raw-results opt-out. Rebuilds preserve operator link exclusions. Song search likewise collapses one recording across sources only on a shared YouTube video ID or an authority link, never on titles.
+  and a raw-results opt-out. Rebuilds preserve operator link exclusions. Song identity groups (canonical_songs) follow the same rules: shared YouTube video IDs or MusicBrainz/Wikidata song links only, never titles.
 - Index acknowledgments are revision-fenced. Partial charts never overwrite
   richer lookup metadata. Responses, queries, expansion pages and imports have
   explicit budgets; exploration avoids a popularity-only starvation loop.

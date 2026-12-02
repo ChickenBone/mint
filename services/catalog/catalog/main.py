@@ -205,6 +205,7 @@ def main():
                     if row is None:
                         parser.error("Artist link does not exist")
                 rebuild_artists(conn)
+                rebuild_artists(conn, "song")
                 if args.command == "reconcile-artists" and args.refresh_evidence:
                     refreshed = conn.execute(
                         """UPDATE jobs SET due_at=now(),ready=true

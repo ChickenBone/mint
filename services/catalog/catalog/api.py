@@ -16,7 +16,7 @@ from catalog import demand as demand_hints
 from catalog.config import Settings, allowed_hosts
 from catalog.indexer import VECTOR_ERRORS
 from catalog.model import fuse
-from catalog.identity import artist_groups, song_groups
+from catalog.identity import artist_groups
 from catalog.providers import EntitySource
 from catalog.reconcile import ReconciliationBodyLimit
 from catalog.store import SCHEMA_VERSION, Store
@@ -112,7 +112,6 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=50)] = 20,
         mode: Literal["hybrid", "lexical"] = "hybrid",
         group_artists: bool = True,
-        group_songs: bool = True,
     ):
         query = " ".join(q.split())
         if not query:
@@ -146,7 +145,6 @@ def create_app(
                     f"SELECT {FIELDS} FROM entities WHERE key=ANY(%s)", (keys,)
                 ).fetchall()
                 groups = artist_groups(conn, keys)
-                recordings = song_groups(conn, keys) if group_songs else {}
             metadata = {row["key"]: row for row in rows}
             valid_semantic = [
                 point["key"]
@@ -164,10 +162,6 @@ def create_app(
             for key, score in ranking:
                 group = groups.get(key, {})
                 identity = group.get("canonical_id", key) if group_artists else key
-                recording = recordings.get(key)
-                if recording:
-                    identity = "song:" + recording["canonical_id"]
-                    group = {"song_group": recording}
                 if identity in seen:
                     continue
                 seen.add(identity)
@@ -176,7 +170,6 @@ def create_app(
                 "query": query,
                 "mode": mode,
                 "group_artists": group_artists,
-                "group_songs": group_songs,
                 "results": results[:limit],
                 "has_more": len(results) > limit,
             }

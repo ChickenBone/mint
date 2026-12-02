@@ -15,20 +15,37 @@ def artist_identity(source: str, identifier: str) -> str:
     )
 
 
-def ensure_artist(conn, identity):
+def song_identity(source: str, identifier: str) -> str:
+    # One 11-character video ID is one recording across YouTube and YouTube Music.
+    entity_key("us" if source == "apple" else "global", "song", identifier, source)
+    return f"{'ytmusic' if source == 'youtube' else source}:song:{provider_id(identifier, source)}"
+
+
+TABLES = {
+    "artist": ("canonical_artists", "artist_identity", artist_identity),
+    "song": ("canonical_songs", "song_identity", song_identity),
+}
+
+
+def ensure_artist(conn, identity, entity="artist"):
     conn.execute(
-        """INSERT INTO canonical_artists(identity,canonical_id) VALUES (%s,%s)
-           ON CONFLICT DO NOTHING""",
+        f"""INSERT INTO {TABLES[entity][0]}(identity,canonical_id) VALUES (%s,%s)
+            ON CONFLICT DO NOTHING""",
         (identity, identity),
     )
 
 
-def link_artist(conn, key, source, kind, identifier):
+def link_song(conn, key, source, kind, identifier):
+    link_artist(conn, key, source, kind, identifier, "song")
+
+
+def link_artist(conn, key, source, kind, identifier, entity="artist"):
     """Caller holds catalog_budget, serializing identity changes with ingestion."""
+    table, column, make_identity = TABLES[entity]
     row = conn.execute(
-        "SELECT source,kind,artist_identity FROM entities WHERE key=%s", (key,)
+        f"SELECT source,kind,{column} AS identity FROM entities WHERE key=%s", (key,)
     ).fetchone()
-    if not row or row["kind"] != "artist" or kind != "artist" or source == "amazon":
+    if not row or row["kind"] != entity or kind != entity or source == "amazon":
         return
     status = conn.execute(
         """SELECT canonical_status FROM entity_links
@@ -37,13 +54,13 @@ def link_artist(conn, key, source, kind, identifier):
     ).fetchone()
     if status["canonical_status"] == "excluded" or row["source"] not in AUTHORITIES:
         return
-    left = row["artist_identity"]
-    right = artist_identity(source, identifier)
-    ensure_artist(conn, left)
-    ensure_artist(conn, right)
+    left = row["identity"]
+    right = make_identity(source, identifier)
+    ensure_artist(conn, left, entity)
+    ensure_artist(conn, right, entity)
     groups = conn.execute(
-        """SELECT identity,canonical_id FROM canonical_artists WHERE canonical_id IN
-           (SELECT canonical_id FROM canonical_artists WHERE identity=ANY(%s))
+        f"""SELECT identity,canonical_id FROM {table} WHERE canonical_id IN
+           (SELECT canonical_id FROM {table} WHERE identity=ANY(%s))
            ORDER BY identity""",
         ([left, right],),
     ).fetchall()
@@ -62,7 +79,7 @@ def link_artist(conn, key, source, kind, identifier):
     else:
         state = "accepted"
         conn.execute(
-            """UPDATE canonical_artists SET canonical_id=%s WHERE canonical_id=ANY(%s)""",
+            f"""UPDATE {table} SET canonical_id=%s WHERE canonical_id=ANY(%s)""",
             (
                 min(member["identity"] for member in groups),
                 list({m["canonical_id"] for m in groups}),
@@ -75,104 +92,35 @@ def link_artist(conn, key, source, kind, identifier):
     )
 
 
-def rebuild_artists(conn):
+def rebuild_artists(conn, entity="artist"):
     """Rebuild derived groups from retained evidence, preserving explicit exclusions."""
+    table, column, _ = TABLES[entity]
     conn.execute("SELECT entities FROM catalog_budget FOR UPDATE")
-    conn.execute("DELETE FROM canonical_artists")
+    conn.execute(f"DELETE FROM {table}")
     conn.execute(
-        """INSERT INTO canonical_artists(identity,canonical_id)
-           SELECT DISTINCT artist_identity,artist_identity FROM entities
-           WHERE artist_identity IS NOT NULL"""
+        f"""INSERT INTO {table}(identity,canonical_id)
+            SELECT DISTINCT {column},{column} FROM entities WHERE {column} IS NOT NULL"""
     )
     conn.execute(
-        "UPDATE entity_links SET canonical_status='unreviewed' WHERE canonical_status<>'excluded'"
+        """UPDATE entity_links SET canonical_status='unreviewed'
+           WHERE canonical_status<>'excluded' AND kind=%s""",
+        (entity,),
     )
     # A server cursor bounds memory during an existing-catalog backfill.
-    with conn.cursor(name="artist_identity_backfill") as cursor:
+    with conn.cursor(name=f"{entity}_identity_backfill") as cursor:
         cursor.execute(
             """SELECT l.key,l.provider,l.kind,l.identifier FROM entity_links l
-               JOIN entities e ON e.key=l.key WHERE e.kind='artist' AND l.kind='artist'
+               JOIN entities e ON e.key=l.key WHERE e.kind=%s AND l.kind=%s
                AND e.source=ANY(%s) AND l.canonical_status<>'excluded'
                ORDER BY l.key,l.provider,l.identifier""",
-            (list(AUTHORITIES),),
+            (entity, entity, list(AUTHORITIES)),
         )
         for row in cursor:
-            link_artist(conn, row["key"], row["provider"], row["kind"], row["identifier"])
+            link_artist(conn, row["key"], row["provider"], row["kind"], row["identifier"], entity)
 
 
-def song_groups(conn, keys):
-    """Group the same recording across sources within one candidate window.
-
-    Only exact evidence merges: a shared YouTube video ID (youtube/ytmusic) or a retained
-    MusicBrainz/Wikidata link to another source's ID. Titles never prove equivalence, and
-    components that would hold two different IDs for one provider stay apart.
-    """
-    rows = conn.execute(
-        """SELECT key,source,provider_id FROM entities
-           WHERE kind='song' AND key=ANY(%s) ORDER BY key""",
-        (list(keys),),
-    ).fetchall()
-    members = {row["key"]: row for row in rows}
-    if len(members) < 2:
-        return {}
-    edges = []
-    by_video = {}
-    for key, row in members.items():
-        if row["source"] in ("youtube", "ytmusic"):
-            by_video.setdefault(row["provider_id"], []).append(key)
-    for video_keys in by_video.values():
-        edges.extend((video_keys[0], other) for other in video_keys[1:])
-    links = conn.execute(
-        """SELECT e.key AS left_key,t.key AS right_key
-           FROM entities e JOIN entity_links l ON l.key=e.key
-           JOIN entities t ON t.source=l.provider AND t.provider_id=l.identifier
-             AND t.kind='song'
-           WHERE e.key=ANY(%s) AND t.key=ANY(%s) AND e.kind='song'
-             AND e.source IN ('musicbrainz','wikidata') AND l.kind='song'
-             AND l.canonical_status NOT IN ('excluded','conflict')
-           ORDER BY e.key,t.key""",
-        (list(members), list(members)),
-    ).fetchall()
-    edges.extend((link["left_key"], link["right_key"]) for link in links)
-
-    def provider_ids(row):
-        source = "ytmusic" if row["source"] == "youtube" else row["source"]
-        return source, row["provider_id"]
-
-    parent = {key: key for key in members}
-    held = {key: {provider_ids(members[key])} for key in members}
-
-    def find(key):
-        while parent[key] != key:
-            parent[key] = parent[parent[key]]
-            key = parent[key]
-        return key
-
-    for left, right in edges:
-        a, b = find(left), find(right)
-        if a == b:
-            continue
-        first = {}
-        for source, identifier in held[a] | held[b]:
-            if first.setdefault(source, identifier) != identifier:
-                break
-        else:
-            parent[max(a, b)] = min(a, b)
-            held[min(a, b)] = held[a] | held[b]
-    components = {}
-    for key in members:
-        components.setdefault(find(key), []).append(key)
-    groups = {}
-    for canonical_id, component in components.items():
-        if len(component) < 2:
-            continue
-        providers = [
-            {"key": key, "source": members[key]["source"], "provider_id": members[key]["provider_id"]}
-            for key in sorted(component)
-        ]
-        for key in component:
-            groups[key] = {"canonical_id": canonical_id, "providers": providers}
-    return groups
+def rebuild_songs(conn):
+    rebuild_artists(conn, "song")
 
 
 def artist_groups(conn, keys):

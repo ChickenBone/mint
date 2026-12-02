@@ -8,8 +8,9 @@ from catalog.graph import MAX_EDGES, MAX_NODES
 
 
 FIELDS = """e.key,e.title,e.artist,e.source,e.kind,e.popularity,e.revision,
-            e.indexed_revision,e.genres,e.url,c.canonical_id"""
-FROM = """FROM entities e LEFT JOIN canonical_artists c ON c.identity=e.artist_identity"""
+            e.indexed_revision,e.genres,e.url,COALESCE(c.canonical_id,s.canonical_id) AS canonical_id"""
+FROM = """FROM entities e LEFT JOIN canonical_artists c ON c.identity=e.artist_identity
+         LEFT JOIN canonical_songs s ON s.identity=e.song_identity"""
 KINDS = ("artist", "album", "song")
 RECORD_LIMIT = 150
 NEIGHBOR_LIMIT = 60
@@ -93,8 +94,10 @@ def catalog_network(conn, *, key=None, query="", after="", limit=10):
         aliases = [
             row["key"]
             for row in conn.execute(
-                """SELECT e.key FROM entities e JOIN canonical_artists c
-                   ON c.identity=e.artist_identity WHERE c.canonical_id=%s""",
+                """SELECT e.key FROM entities e
+                   LEFT JOIN canonical_artists c ON c.identity=e.artist_identity
+                   LEFT JOIN canonical_songs s ON s.identity=e.song_identity
+                   WHERE COALESCE(c.canonical_id,s.canonical_id)=%s""",
                 (root["canonical_id"],),
             ).fetchall()
         ]

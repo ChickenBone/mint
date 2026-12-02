@@ -81,6 +81,14 @@ def ingest(conn, entities, capacity, *, merge_relationships=False):
            ORDER BY identity ON CONFLICT DO NOTHING"""
     )
     conn.execute(
+        """INSERT INTO canonical_songs(identity,canonical_id)
+           SELECT DISTINCT identity,identity FROM (
+             SELECT (CASE WHEN source='youtube' THEN 'ytmusic' ELSE source END
+                     || ':song:' || provider_id) AS identity
+             FROM pg_temp.catalog_ingest_stage WHERE kind='song') songs
+           ORDER BY identity ON CONFLICT DO NOTHING"""
+    )
+    conn.execute(
         """INSERT INTO source_metrics(source,entities,indexed)
            SELECT source,count(*) FILTER(WHERE is_new),
              -count(*) FILTER(WHERE accepted AND changed AND was_indexed)

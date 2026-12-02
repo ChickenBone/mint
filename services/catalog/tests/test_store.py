@@ -55,7 +55,7 @@ def test_main_v9_upgrades_forward_preserving_metadata_and_pending_demand(unmigra
         store.migrate()
         assert client.get("/readyz").status_code == 200
     with store.transaction() as conn:
-        assert conn.execute("SELECT max(version) AS n FROM catalog_schema").fetchone()["n"] == 11
+        assert conn.execute("SELECT max(version) AS n FROM catalog_schema").fetchone()["n"] == 12
         assert conn.execute("SELECT title FROM entities WHERE key=%s", (song.key,)).fetchone()[
             "title"
         ] == song.title
@@ -94,7 +94,7 @@ def test_main_v9_upgrades_forward_preserving_metadata_and_pending_demand(unmigra
 
 def test_fresh_database_installs_both_demand_and_album_schema(store):
     with store.transaction() as conn:
-        assert conn.execute("SELECT max(version) AS n FROM catalog_schema").fetchone()["n"] == 11
+        assert conn.execute("SELECT max(version) AS n FROM catalog_schema").fetchone()["n"] == 12
         assert conn.execute("SELECT count(*) AS n FROM priority_artists").fetchone()["n"] == 0
         store.enqueue(conn, "mb-search", "global", "song", "example query", demand_priority=95)
         store.enqueue(
