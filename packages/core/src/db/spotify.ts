@@ -42,6 +42,24 @@ export const spotifyPlaylists = pgTable("spotify_playlists", {
   lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
 }, (t) => [uniqueIndex("spotify_playlists_source_idx").on(t.userId, t.providerId)]);
 
+/** Latest snapshot of up to 50 recently played Spotify tracks; replaced wholesale on each successful import. */
+export const spotifyRecentPlays = pgTable("spotify_recent_plays", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").notNull().references(() => spotifyAccounts.userId, { onDelete: "cascade" }),
+  position: integer("position").notNull(),
+  playedAt: timestamp("played_at", { withTimezone: true }).notNull(),
+  providerId: text("provider_id"),
+  providerUri: text("provider_uri"),
+  title: text("title").notNull(),
+  artists: jsonb("artists").$type<string[]>().notNull(),
+  album: text("album"),
+  durationMs: integer("duration_ms"),
+  isrc: text("isrc"),
+  status: text("status").notNull(),
+  reason: text("reason").notNull(),
+  trackId: uuid("track_id").references(() => tracks.id, { onDelete: "set null" }),
+}, (t) => [uniqueIndex("spotify_recent_plays_order_idx").on(t.userId, t.position), index("spotify_recent_plays_track_idx").on(t.trackId)]);
+
 export type SpotifyMatchStatus = "matched" | "missing" | "unavailable" | "ambiguous";
 export const spotifyEntries = pgTable("spotify_entries", {
   id: uuid("id").primaryKey(),

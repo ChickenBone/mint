@@ -5,6 +5,23 @@ import { PLAYABLE } from "@mint/core/playback";
 import { musicExclusions, musicHistory, musicLikes } from "@mint/core/music-db";
 import { similarAnalyzedTracks } from "@mint/core/analysis-db";
 import { MusicError } from "@mint/core/music";
+import { spotifyRecentSeedArtists } from "@mint/core/spotify-store";
+
+type Candidate = typeof schema.tracks.$inferSelect;
+export function rankLibraryCandidates(input: { userId: string; day: string; candidates: Candidate[]; artists: Set<string>; albums: Set<string>;
+  recentArtists: Set<string>; counts: Map<string, number>; picked: boolean }) {
+  const { userId, day, candidates, artists, albums, recentArtists, counts, picked } = input;
+  const hash = (id: string) => { let n = 0; for (const c of `${day}${userId}${id}`) n = (Math.imul(n, 31) + c.charCodeAt(0)) | 0; return n >>> 0; };
+  return candidates.map((track) => {
+    const sameArtist = artists.has(track.artist), sameAlbum = albums.has(`${track.artist}\0${track.album}`);
+    const recent = !sameArtist && recentArtists.has(track.artist);
+    const unheard = !counts.has(track.id);
+    return { track, score: (sameArtist ? 4 : recent ? 3 : 0) + (sameAlbum ? 2 : 0) + (unheard ? 1 : 0),
+      reason: sameAlbum ? `From the same album by ${track.artist}` : sameArtist ? `More ${track.artist}, based on ${picked ? "your picks" : "what you like"}`
+        : recent ? `More ${track.artist}, based on your recent Spotify listening`
+        : unheard ? "Something you haven’t played yet" : "From elsewhere in your library" };
+  }).sort((a, b) => b.score - a.score || hash(a.track.id) - hash(b.track.id));
+}
 
 export type DiscoveryMode = "for-you" | "recent" | "rediscover" | "radio" | "sonic";
 export async function discoverMusic(db: Db, userId: string, mode: DiscoveryMode, seeds: string[] = [], limit = 50) {
@@ -41,24 +58,19 @@ export async function discoverMusic(db: Db, userId: string, mode: DiscoveryMode,
     .groupBy(musicHistory.trackId).orderBy(desc(sql`max(${musicHistory.createdAt})`)).limit(2000);
   const liked = await db.select({ id: musicLikes.trackId }).from(musicLikes).where(and(eq(musicLikes.userId, userId), notInArray(musicLikes.trackId, excluded))).orderBy(desc(musicLikes.createdAt)).limit(100);
   const seedIds = seeds.length ? seeds : [...new Set([...liked.map((r) => r.id), ...plays.slice(0, 30).map((r) => r.id)])].slice(0, 100);
-  if (mode === "radio" && !seedIds.length) throw new MusicError("Choose a song, artist or several seeds to start a radio.");
+  // Explicit picks win; otherwise this user's own recent Spotify plays also seed artist matches (bounded, user-scoped).
+  const recentArtists = new Set(seeds.length ? [] : await spotifyRecentSeedArtists(db, userId, 25));
+  if (mode === "radio" && !seedIds.length && !recentArtists.size) throw new MusicError("Choose a song, artist or several seeds to start a radio.");
   const seedTracks = seedIds.length ? await db.select().from(t).where(and(conditions, inArray(t.id, seedIds))) : [];
   const artists = new Set(seedTracks.map((r) => r.artist)), albums = new Set(seedTracks.filter((r) => r.album).map((r) => `${r.artist}\0${r.album}`));
+  const lookup = [...new Set([...artists, ...recentArtists])];
   // Query related metadata first rather than loading an arbitrary recent slice of a large library.
-  const related = artists.size ? await db.select().from(t).where(and(conditions, inArray(t.artist, [...artists]), notInArray(t.id, seedIds))).orderBy(asc(t.id)).limit(2000) : [];
+  const related = lookup.length ? await db.select().from(t).where(and(conditions, inArray(t.artist, lookup), ...(seedIds.length ? [notInArray(t.id, seedIds)] : []))).orderBy(asc(t.id)).limit(2000) : [];
   const fallback = await db.select().from(t).where(and(conditions, ...(seedIds.length ? [notInArray(t.id, seedIds)] : [])))
     .orderBy(desc(t.createdAt), asc(t.id)).limit(500);
-  const counts = new Map(plays.map((p) => [p.id, p.count]));
-  const day = new Date().toISOString().slice(0, 10);
-  const hash = (id: string) => { let n = 0; for (const c of `${day}${userId}${id}`) n = (Math.imul(n, 31) + c.charCodeAt(0)) | 0; return n >>> 0; };
-  const rows = [...new Map([...related, ...fallback].map((r) => [r.id, r])).values()].map((track) => {
-    const sameArtist = artists.has(track.artist), sameAlbum = albums.has(`${track.artist}\0${track.album}`);
-    const unheard = !counts.has(track.id);
-    return { track, score: (sameArtist ? 4 : 0) + (sameAlbum ? 2 : 0) + (unheard ? 1 : 0),
-      reason: sameAlbum ? `From the same album by ${track.artist}` : sameArtist ? `More ${track.artist}, based on ${seeds.length ? "your picks" : "what you like"}`
-        : unheard ? "Something you haven’t played yet" : "From elsewhere in your library" };
-  }).sort((a, b) => b.score - a.score || hash(a.track.id) - hash(b.track.id));
-  return { items: rows.slice(0, limit), explanation: seedTracks.length
+  const rows = rankLibraryCandidates({ userId, day: new Date().toISOString().slice(0, 10), picked: seeds.length > 0, artists, albums, recentArtists,
+    counts: new Map(plays.map((p) => [p.id, p.count])), candidates: [...new Map([...related, ...fallback].map((r) => [r.id, r])).values()] });
+  return { items: rows.slice(0, limit), explanation: seedTracks.length || recentArtists.size
     ? "A daily mix of artists and albums you like, plus a few songs you haven’t played."
     : "Like songs and keep listening to make this mix yours." };
 }
