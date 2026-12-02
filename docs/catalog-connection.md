@@ -1,10 +1,12 @@
-# Optional standalone catalog connection
+# Optional artist/album catalog bridge
 
-Mint works without the standalone catalog. An optional metadata-only connection
-adds catalog albums and their recording lists alongside the existing playable
-library. Catalog recordings are not player items, queue entries or downloaded
-files. Only **Add to library** uses Mint's existing explicit, account-bound
-recording request flow; browsing never starts acquisition.
+This optional authenticated bridge adds catalog albums and their recording
+lists alongside the existing playable library. It is separate from the required
+standalone catalog search service documented in
+[self-hosting](self-hosting.md#required-standalone-metadata-catalog-and-operations-console).
+Catalog recordings are not player items, queue entries or downloaded files. Only
+**Add to library** uses Mint's existing explicit, account-bound recording request
+flow; browsing never starts acquisition.
 Artist catalog shelves require ready verified artist metadata. Existing local
 album views can show catalog recordings only when their indexed playable tracks
 have one unambiguous explicit MusicBrainz release-group ID. Names/titles alone

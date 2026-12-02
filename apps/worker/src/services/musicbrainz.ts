@@ -1,5 +1,6 @@
 import { optionalEnv } from "@mint/core/env";
-import { catalogIdentityMatches, sameRecordingVersion } from "@mint/core/matching";
+import { catalogIdentityMatches, catalogRecordingTitleMatches, catalogRecordingTitleSearchText } from "@mint/core/matching";
+import { lookupCatalogEntity, searchCatalog, type CatalogEntity, type CatalogItem, type CatalogRequestOptions } from "@mint/core/catalog-client";
 import { HttpError, type RequestOpts } from "../http";
 import { log } from "../log";
 import { canonicalPublicUrl, getPublicReadCache, PublicProviderBusyError, publicCacheKey, publicRetryAfter,
@@ -120,34 +121,6 @@ export function musicBrainzJson<T>(
   });
 }
 
-interface MbRecording {
-  id: string;
-  score: number;
-  title: string;
-  length?: number;
-  video?: boolean;
-  disambiguation?: string;
-  "artist-credit"?: Array<{ name: string; artist: { id: string; name: string; aliases?: Array<{ name: string }> } }>;
-  releases?: Array<{
-    id: string;
-    title: string;
-    status?: string;
-    date?: string;
-    "release-group"?: { id: string; "primary-type"?: string; "secondary-types"?: string[] };
-    media?: Array<{ track?: Array<{ length?: number | null }>; tracks?: Array<{ length?: number | null }> }>;
-  }>;
-}
-
-/** The recording length, or else the length its release tracks agree on (within 3s); never a guess. */
-function recordingLengthMs(rec: MbRecording): number | null {
-  if (rec.length && Number.isFinite(rec.length) && rec.length > 0) return rec.length;
-  const lengths = (rec.releases ?? []).flatMap((release) => (release.media ?? []).flatMap((medium) =>
-    [...(medium.track ?? []), ...(medium.tracks ?? [])].flatMap((track) =>
-      typeof track.length === "number" && Number.isFinite(track.length) && track.length > 0 ? [track.length] : []))).sort((a, b) => a - b);
-  if (!lengths.length || lengths[lengths.length - 1]! - lengths[0]! > 3000) return null;
-  return lengths[Math.floor(lengths.length / 2)]!;
-}
-
 export interface MbMatch {
   recordingId: string;
   artistId: string;
@@ -163,6 +136,27 @@ export interface MbMatch {
 
 const esc = (s: string) => s.replace(/(["\\+\-!(){}[\]^~*?:/]|&&|\|\|)/g, "\\$1");
 const norm = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}]+/gu, "");
+const MBID = /^[\da-f]{8}-([\da-f]{4}-){3}[\da-f]{12}$/i;
+type CatalogLookupSuccess = Extract<Awaited<ReturnType<typeof lookupCatalogEntity>>, { status: "ok" }>;
+
+async function lookupCatalogMatch(key: string, options: CatalogRequestOptions): Promise<CatalogLookupSuccess | null> {
+  const result = await lookupCatalogEntity(key, options);
+  if (result.status === "not_configured") throw new Error("The metadata catalog is not configured");
+  if (result.status === "unavailable") throw new Error(`The metadata catalog is unavailable (${result.reason})`);
+  return result.status === "ok" ? result : null;
+}
+
+function catalogSearchError(status: "not_configured" | "unavailable", reason?: string): Error {
+  return status === "not_configured" ? new Error("The metadata catalog is not configured") :
+    new Error(`The metadata catalog is unavailable (${reason ?? "unknown"})`);
+}
+
+function catalogCreditsMatch(query: { title: string; artist: string }, candidate: { title: string; artists: Array<{ name: string }> }) {
+  const wanted = { title: candidate.title, artist: query.artist };
+  if (catalogIdentityMatches(wanted, candidate)) return true;
+  const featured = /\b(?:feat\.?|ft\.?|featuring)\s+(.+?)(?:\)|\]|$)/i.exec(query.title)?.[1];
+  return Boolean(featured && catalogIdentityMatches({ ...wanted, artist: `${query.artist} / ${featured}` }, candidate));
+}
 
 export async function matchRecording(q: {
   title: string;
@@ -170,65 +164,92 @@ export async function matchRecording(q: {
   album?: string | null;
   durationSec?: number | null;
   mbRecordingId?: string | null;
-}, cache?: PublicReadCache | null): Promise<MbMatch | null> {
-  const primaryArtist = q.artist.split(/,|&| feat\.? | ft\.? | with /i)[0]!.trim();
-  const query = `recording:"${esc(q.title)}" AND artist:"${esc(primaryArtist)}"`;
-  const data = q.mbRecordingId ? { recordings: [{ ...await musicBrainzJson<MbRecording>(
-    `${API}/recording/${encodeURIComponent(q.mbRecordingId)}`,
-    { inc: "artists+releases+release-groups+media", fmt: "json" },
-    { cache },
-  ), score: 100 }] } : await musicBrainzJson<{ recordings: MbRecording[] }>(
-    `${API}/recording`,
-    { query, fmt: "json", limit: 15 },
-    { cache },
-  );
+}, options: CatalogRequestOptions = {}): Promise<MbMatch | null> {
+  const primaryArtist = q.artist.split(/,|&|\s+(?:feat\.?|ft\.?|featuring|with)\s+/i)[0]!.trim();
+  let items: CatalogItem[];
+  if (q.mbRecordingId) {
+    if (!MBID.test(q.mbRecordingId)) return null;
+    const recording = await lookupCatalogMatch(`musicbrainz:global:song:${q.mbRecordingId.toLowerCase()}`, options);
+    if (!recording || recording.entity.kind !== "song" || recording.entity.musicBrainzRecordingId !== q.mbRecordingId.toLowerCase()) return null;
+    items = [{ ...recording.entity, matched: true }];
+  } else {
+    const query = `${catalogRecordingTitleSearchText(q.title).slice(0, 126)} ${primaryArtist.slice(0, 126)}`.trim();
+    const found = await searchCatalog(query, { ...options, kind: "song", limit: 15, timeoutMs: options.timeoutMs ?? 5_000 });
+    if (found.status === "not_configured" || found.status === "unavailable") {
+      throw catalogSearchError(found.status, found.status === "unavailable" ? found.reason : undefined);
+    }
+    items = found.items.filter((item) => item.matched && item.musicBrainzRecordingId).slice(0, 15);
+  }
+  if (!items.length) return null;
 
-  type Candidate = { rec: MbRecording; rel: NonNullable<MbRecording["releases"]>[number]; score: number };
+  const songs = (await Promise.all(items.map(async (item, index) => {
+    const detail = await lookupCatalogMatch(item.key, options);
+    if (!detail || detail.entity.key !== item.key || detail.entity.kind !== "song" ||
+      detail.entity.musicBrainzRecordingId !== item.musicBrainzRecordingId ||
+      detail.musicBrainz?.video === true || !catalogRecordingTitleMatches(q.title, item.title, detail.musicBrainz?.disambiguation)) return null;
+    if (q.durationSec && detail.durationSec && Math.abs(detail.durationSec - q.durationSec) > 12) return null;
+    if (q.mbRecordingId && q.durationSec && (!detail.durationSec || Math.abs(detail.durationSec - q.durationSec) > 2.5)) return null;
+    return { item, detail, index };
+  }))).filter((song): song is NonNullable<typeof song> => song !== null);
+  if (!songs.length) return null;
+
+  const artistKeys = [...new Set(songs.flatMap(({ detail }) => detail.artistKeys.slice(0, 4)))].slice(0, 60);
+  const albumKeys = [...new Set(songs.flatMap(({ detail }) => detail.albumKeys.slice(0, 8)))].slice(0, 60);
+  const [artistDetails, albumDetails] = await Promise.all([
+    Promise.all(artistKeys.map((key) => lookupCatalogMatch(key, options))),
+    Promise.all(albumKeys.map((key) => lookupCatalogMatch(key, options))),
+  ]);
+  const artists = new Map(artistKeys.flatMap((key, index) => {
+    const detail = artistDetails[index];
+    return detail?.entity.kind === "artist" && detail.entity.source === "musicbrainz" && MBID.test(detail.entity.providerId)
+      ? [[key, { id: detail.entity.providerId, name: detail.entity.title, aliases: detail.musicBrainz?.aliases }] as const] : [];
+  }));
+  const albums = new Map(albumKeys.flatMap((key, index) => {
+    const detail = albumDetails[index];
+    return detail?.entity.kind === "album" && detail.entity.source === "musicbrainz" && MBID.test(detail.entity.providerId)
+      ? [[key, { entity: detail.entity, annotations: detail.musicBrainz }] as const] : [];
+  }));
+  type Candidate = { item: CatalogItem; artist: { id: string; name: string }; album: CatalogEntity;
+    score: number; index: number; durationSec: number | null };
   const candidates: Candidate[] = [];
-  for (const found of data.recordings ?? []) {
-    const length = recordingLengthMs(found);
-    const rec = length ? { ...found, length } : found;
-    if (rec.score < 80 || !rec["artist-credit"]?.length) continue;
-    if (rec.video === true || !sameRecordingVersion(q.title, `${rec.title} ${rec.disambiguation ?? ""}`) ||
-      !catalogIdentityMatches(q, { title: rec.title, artists: rec["artist-credit"].map((credit) => ({
-      name: credit.name, aliases: [credit.artist?.name, ...(credit.artist?.aliases?.map((alias) => alias.name) ?? [])].filter((name): name is string => Boolean(name)),
-    })) })) continue;
-    if (q.mbRecordingId && rec.id !== q.mbRecordingId) continue;
-    if (q.mbRecordingId && q.durationSec && (!rec.length || Math.abs(rec.length / 1000 - q.durationSec) > 2.5)) continue;
-    if (q.durationSec && rec.length && Math.abs(rec.length / 1000 - q.durationSec) > 12) continue;
-    for (const rel of rec.releases ?? []) {
-      const rg = rel["release-group"];
-      if (!rg) continue;
-      if (q.mbRecordingId && q.album && norm(rel.title) !== norm(q.album)) continue;
-      let score = rec.score;
-      if (rel.status === "Official") score += 10;
-      if (rg["primary-type"] === "Album") score += 8;
-      else if (rg["primary-type"] === "EP") score += 4;
-      if (rg["secondary-types"]?.length) score -= 25; // compilations, live, remixes
-      if (q.album && norm(rel.title) === norm(q.album)) score += 30;
-      candidates.push({ rec, rel, score });
+  for (const { item, detail, index } of songs) {
+    const credits = detail.artistKeys.flatMap((key) => {
+      const artist = artists.get(key);
+      return artist ? [{ name: artist.name, aliases: artist.aliases }] : [];
+    })
+      .sort((a, b) => (norm(item.artist).indexOf(norm(a.name)) < 0 ? Infinity : norm(item.artist).indexOf(norm(a.name))) -
+        (norm(item.artist).indexOf(norm(b.name)) < 0 ? Infinity : norm(item.artist).indexOf(norm(b.name))));
+    if (!credits.length || !catalogCreditsMatch(q, { title: item.title, artists: credits })) continue;
+    const primaryArtistKey = detail.artistKeys.find((key) => artists.get(key)?.name === credits[0]!.name);
+    const primaryArtist = primaryArtistKey ? artists.get(primaryArtistKey) : undefined;
+    if (!primaryArtist) continue;
+    for (const key of detail.albumKeys.slice(0, 8)) {
+      const album = albums.get(key);
+      if (!album) continue;
+      if (q.mbRecordingId && q.album && norm(album.entity.title) !== norm(q.album)) continue;
+      let score = 0;
+      if (album.annotations?.primaryType === "Album") score += 8;
+      else if (album.annotations?.primaryType === "EP") score += 4;
+      if (album.annotations?.secondaryTypes?.length) score -= 25;
+      if (q.album && norm(album.entity.title) === norm(q.album)) score += 30;
+      candidates.push({ item, artist: { id: primaryArtist.id, name: primaryArtist.name }, album: album.entity, score, index, durationSec: detail.durationSec });
     }
   }
-  candidates.sort((a, b) => b.score - a.score);
+  candidates.sort((a, b) => b.score - a.score || a.index - b.index);
   const best = candidates[0];
   if (!best) return null;
-  const credit = best.rec["artist-credit"]![0]!;
-  const ambiguous = new Set(candidates.map((candidate) => candidate.rec.id)).size > 1;
+  const ambiguous = new Set(candidates.map((candidate) => candidate.item.musicBrainzRecordingId)).size > 1;
   return {
-    recordingId: best.rec.id,
-    artistId: credit.artist.id,
-    artist: credit.artist.name,
-    title: best.rec.title,
-    releaseGroupId: best.rel["release-group"]!.id,
-    album: best.rel.title,
-    year: best.rel.date ? Number(best.rel.date.slice(0, 4)) || null : null,
+    recordingId: best.item.musicBrainzRecordingId!,
+    artistId: best.artist.id,
+    artist: best.artist.name,
+    title: best.item.title,
+    releaseGroupId: best.album.providerId,
+    album: best.album.title,
+    year: null,
     ambiguous,
-    durationSec: !ambiguous &&
-      best.rec.length && Number.isFinite(best.rec.length) && best.rec.length > 0 ? Math.round(best.rec.length / 1000) : null,
-    officialDurationsSec: [...new Set(candidates.filter(({ rec, rel }) =>
-      rel.status === "Official" && (rel["release-group"]?.["secondary-types"] ?? []).every((type) => type === "Compilation") &&
-      rec.length && Number.isFinite(rec.length) && rec.length > 0)
-      .map(({ rec }) => Math.round(rec.length! / 1000)).filter((length) => length > 0))],
+    durationSec: !ambiguous ? best.durationSec : null,
+    officialDurationsSec: [],
   };
 }
 

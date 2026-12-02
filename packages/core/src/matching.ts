@@ -153,6 +153,18 @@ export function sameRecordingVersion(requestedTitle: string, videoTitle: string)
   return VERSIONS.every((version) => wanted.includes(version) === found.includes(version));
 }
 
+/** Compare a catalog title plus its separate disambiguation without mistaking version labels for song-title words. */
+export function catalogRecordingTitleMatches(requestedTitle: string, catalogTitle: string, disambiguation = "") {
+  const withoutVersionWords = (value: string) => coreTitle(value).split(" ").filter((word) => !VERSIONS.includes(word)).join(" ");
+  return withoutVersionWords(requestedTitle) === withoutVersionWords(catalogTitle) &&
+    sameRecordingVersion(requestedTitle, `${catalogTitle} ${disambiguation}`);
+}
+
+/** Search without version qualifiers, which may be stored separately from the catalog's recording title. */
+export function catalogRecordingTitleSearchText(title: string) {
+  return coreTitle(title).split(" ").filter((word) => !VERSIONS.includes(word)).join(" ");
+}
+
 export function sourceKind(video: Pick<AudioCandidate, "title" | "channel">): AudioSourceKind {
   const title = normalizeRecordingText(video.title), channel = normalizeRecordingText(video.channel);
   const withoutLyricLabel = title.replace(/\b(?:official )?lyrics?(?: video)?\b/g, "");

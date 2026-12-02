@@ -64,8 +64,8 @@ scoped so a previous track's slider event cannot seek the newly selected track.
 - **Home:** bounded personal recommendations, album browsing, recent additions
   and rediscovery when listening history supports it. Empty shelves are not
   filled with invented tracks or popularity claims.
-- **Search:** automatic local song/album/artist search and an independent
-  MusicBrainz recording search. Query changes cancel stale requests; partial
+- **Search:** automatic local song/album/artist search and catalog-backed
+  recording search. Query changes cancel stale requests; partial
   provider failure does not hide working library results. Only an explicit
   **Add to library** action requests missing music. Browsing and Play never
   acquire audio. A requested recording is not labeled playable.

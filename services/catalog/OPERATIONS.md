@@ -95,6 +95,11 @@ and unranked artist order do not.
 ## Live console
 
 The search service serves `/`, static local assets and an operator console.
+Keep this service running for complete Mint Search, saved-request metadata
+enrichment and worker acquisition identity matching. Check `GET /readyz` for
+readiness; a temporary catalog outage must remain visible as unavailable in
+Mint rather than being presented as empty search results. The console is served
+at the loopback-bound search origin (default `http://localhost:8097/`).
 `/v1/console/live` is a same-origin WebSocket with five-second database snapshots;
 clients share a process-local five-second cache, with at most eight live streams.
 The map defaults to **Embedding Atlas**, Apple's MIT-licensed WebGPU component,
@@ -600,11 +605,13 @@ an operator-managed load balancer instead of this fixed port.
 
 ## Connecting Mint
 
-Mint's web service (listener Search) and pipeline worker (search-request
-enrichment) read this catalog over HTTP only, through `MINT_CATALOG_URL`, an
-origin such as `http://catalog-search:8080`. Neither side connects to the other's
-databases; Mint matches results app-side using explicit MusicBrainz recording
-IDs. Catalog metadata never creates Mint tracks, ownership or acquisition jobs.
+Mint's web service (listener Search and saved-request enrichment) and pipeline
+worker (acquisition identity matching) read this catalog over HTTP only, through
+`MINT_CATALOG_URL`, an origin such as `http://catalog-search:8080`. Neither side
+connects to the other's databases. Search results are matched app-side using
+explicit MusicBrainz recording IDs; worker matching likewise uses catalog
+records, never live MusicBrainz search. Catalog metadata never creates Mint
+tracks, ownership or acquisition jobs.
 
 Mint runs in another Compose project and cannot reach the loopback-only host
 port, so both projects join an external Docker network. Start the catalog first:
@@ -644,16 +651,24 @@ the bridge. Neither connection grants access to either service's database.
 ### Demand-driven crawling
 
 Set the same `CATALOG_DEMAND_TOKEN` (32-256 printable characters) for the
-catalog's `search` service and Mint's web service to let listener behaviour
+catalog's `search` service and Mint's web and worker services to let listener behaviour
 steer the crawler. Mint batches anonymous hints (no user ids) every two seconds
 to `POST /v1/demand` with a bearer token: listener searches, opened artist and
-album pages, and recorded plays (never private sessions or paused history). The
+album pages, and recorded plays (never private sessions or paused history).
+Explicit imports without a recording MBID also send a `recording` signal from
+the acquisition worker. These queue only MusicBrainz search/detail ingestion,
+not audio acquisition, through the same source enablement, leases and shared
+host backoff. Explicit recording imports can refresh successful search/detail
+jobs after an hour; they never shorten failed/deferred retries or active leases.
+Recording lookups retain duration, video and disambiguation
+evidence before Mint can resolve one compatible recording; ambiguous identities
+remain pending review. The
 catalog turns them into high-priority jobs: YouTube Music, MusicBrainz and (when
 enabled) Apple searches for queries and unmatched plays; discography/album
 lookups for matched artists and albums; and YouTube Music related-song radios
 for played songs. Pending demand survives ranker sweeps and follows bounded
 release expansion; once served, demand clears and the ranker recalculates the
-regular popularity/provenance score. Demand-only searches repeat at most monthly. The endpoint answers 404 when no
+regular popularity/provenance score. Other demand-only searches repeat at most monthly. The endpoint answers 404 when no
 token is set, 401 for a wrong token and 429 past 120 batches a minute; Mint
 never waits for it and drops hints on failure.
 
@@ -663,8 +678,10 @@ with a retry hint, never as "no results". If only Qdrant is down, hybrid search
 answers 503 and Mint retries once in `lexical` mode, labelling those results
 `lexical-only` (less tolerant of misspellings). With `MINT_CATALOG_URL` unset,
 Mint reports that no catalog is configured. Existing-library search and
-playback, and Mint's acquisition-time MusicBrainz matching, do not depend on the
-catalog.
+playback do not depend on the catalog. Worker acquisition identity matching
+also uses the catalog; when it is unavailable, the worker may continue only
+with independent safe-audio evidence and otherwise retries rather than querying
+MusicBrainz directly.
 
 Mint's song-request search collapses MusicBrainz recordings of one song (same
 artist edges and title, sharing a release or a length, or known only from

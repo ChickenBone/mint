@@ -10,6 +10,7 @@ from traceback import extract_tb
 
 import httpx
 import psycopg
+from psycopg.types.json import Jsonb
 
 from catalog.model import (
     chart_entities,
@@ -20,7 +21,9 @@ from catalog.model import (
 )
 from catalog.providers import PUBLIC_SOURCES, SOURCES, external_identity
 from catalog.sources import Deferred, Sources
-from catalog.store import LeaseLost, SEARCH_TASKS, Store
+from catalog.store import (
+    DETAIL_REFRESH_SECONDS, LeaseLost, SEARCH_REFRESH_SECONDS, SEARCH_TASKS, Store,
+)
 from catalog.workers import run_workers
 from catalog.youtube import (
     YOUTUBE_ERRORS,
@@ -141,6 +144,42 @@ def process(store: Store, sources: Sources, job: dict, companions=()):
         inserted = store.ingest(
             conn, entities, merge_relationships=task.startswith("mb-") or task == "lb-chart"
         )
+        if task == "mb-search":
+            # Explicit import demand must enrich recordings through the same shared crawler budgets.
+            for entity in entities:
+                store.enqueue(
+                    conn, "mb-lookup", "global", "song", entity.provider_id,
+                    job["priority"], demand_priority=demand_priority,
+                )
+        if task == "mb-lookup" and job["kind"] == "song":
+            metadata = {}
+            if "disambiguation" in payload:
+                value = payload["disambiguation"]
+                if not isinstance(value, str) or len(value) > 1000:
+                    raise ValueError("Invalid MusicBrainz disambiguation")
+                metadata["disambiguation"] = " ".join(value.split())
+            if "video" in payload:
+                if type(payload["video"]) is not bool:
+                    raise ValueError("Invalid MusicBrainz recording video flag")
+                metadata["video"] = payload["video"]
+            length = payload.get("length")
+            if length is not None:
+                if type(length) is not int or not 0 <= length <= 86400000:
+                    raise ValueError("Invalid MusicBrainz recording length")
+                metadata["duration_ms"] = length
+            conn.execute(
+                """INSERT INTO entity_annotations(key,metadata) VALUES (%s,%s)
+                   ON CONFLICT(key) DO UPDATE
+                   SET metadata=entity_annotations.metadata||excluded.metadata""",
+                (entities[0].key, Jsonb(metadata)),
+            )
+            if demand_priority:
+                for key in (*entities[0].artist_keys[:8], *entities[0].album_keys[:8]):
+                    _, _, kind, identifier = key.split(":")
+                    store.enqueue(
+                        conn, "mb-lookup", "global", kind, identifier, job["priority"],
+                        demand_priority=demand_priority,
+                    )
         if discovery is not None:
             store.view_signals(conn, discovery.views)
             store.public_observations(conn, discovery)
@@ -206,9 +245,9 @@ def process(store: Store, sources: Sources, job: dict, companions=()):
                 leased,
                 store.settings.chart_interval
                 if ranked is not None or task == "yt-feed"
-                else 30 * 86400
+                else SEARCH_REFRESH_SECONDS
                 if task in DEMAND_ONLY_TASKS
-                else 7 * 86400,
+                else DETAIL_REFRESH_SECONDS,
             )
         store.activity(
             conn,

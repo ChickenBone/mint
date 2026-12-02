@@ -1,8 +1,9 @@
-# Optional private connection from Mint to a separately run metadata catalog (services/catalog).
-# Web (listener Search) and the pipeline worker (search-request enrichment) call the catalog's
-# read-only HTTP API server-side. This adds no service, database or published port, and nothing
-# depends on the catalog: while it is down or MINT_CATALOG_URL is unset, Search says so and
-# library search and playback keep working. Acquisition-time MusicBrainz matching is unchanged.
+# Required private connection from Mint to its separately run metadata catalog (services/catalog).
+# Web (listener Search and saved-request enrichment) and the pipeline worker
+# (acquisition identity matching) call the catalog's
+# read-only HTTP API server-side. Run the catalog Compose project continuously alongside Mint.
+# This overlay adds no catalog database or public API port; catalog outages are
+# reported explicitly while library search and playback keep working.
 # Use with docker-compose.yml (or docker-compose.nas.yml), preserving existing overlays.
 #
 # Once per host, before the first start:   docker network create mint-catalog-link
@@ -20,6 +21,8 @@ services:
   worker:
     environment:
       MINT_CATALOG_URL: ${MINT_CATALOG_URL:-http://catalog-search:8080}
+      # Required for background identity enrichment of explicitly requested catalog-only songs.
+      CATALOG_DEMAND_TOKEN: ${CATALOG_DEMAND_TOKEN:-}
     networks: [data, media, mint-catalog-link]
 
 networks:

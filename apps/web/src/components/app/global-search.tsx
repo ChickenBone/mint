@@ -9,9 +9,10 @@ import { Dialog } from "@/components/ui/interactive";
 import { ReportIssueButton } from "@/components/app/report-issue";
 import { fetchCatalog } from "@/lib/browser-catalog";
 import { formatDuration } from "@/lib/format";
-import type { RecordingSearchItem } from "@/lib/music-requests";
+import type { CatalogCollectionAlbum, CatalogSearchSong, RecordingSearchItem } from "@/lib/music-requests";
 import { playerItemSchema, type PlayerItem } from "@/lib/player-protocol";
-import { recordingsOutsideTop, searchResponseIsCurrent, topSearchResult, uniqueExternalResults } from "@/lib/unified-search";
+import { recordingsOutsideTop, searchResponseIsCurrent, topSearchResult, uniqueCatalogAlbums, uniqueCatalogSongs,
+  uniqueExternalResults } from "@/lib/unified-search";
 import { useRealtime } from "@/components/realtime";
 import { TrackMenuButton, usePlayer } from "./player";
 import { ArtistLink } from "./music-links";
@@ -40,19 +41,36 @@ export async function requestCatalogRecording(token: string, youtubeUrl?: string
 type ResultGroup = { label: string; type: "track" | "artist" | "album"; items: PlayerItem[] };
 type LocalResult = { query: string; groups: ResultGroup[]; errors: number; loading: boolean };
 type RecordingResult = RecordingSearchItem;
-type TopCandidate = Pick<PlayerItem, "title" | "artist" | "type"> & (
-  { source: "library" | "catalog-artist"; item: PlayerItem } | { source: "recording"; recording: RecordingResult }
-);
+type TopCandidate = Pick<PlayerItem, "title" | "artist" | "type"> &
+  ({ source: "library" | "catalog-artist" | "catalog-album"; item: PlayerItem } |
+    { source: "recording"; recording: RecordingResult });
 type CatalogArtist = { id: string; name: string };
-type ExternalResult = { query: string; items: RecordingResult[]; artists: CatalogArtist[]; loading: boolean; error: string };
+type ExternalResult = { query: string; items: RecordingResult[]; songs: CatalogSearchSong[]; albums: CatalogCollectionAlbum[];
+  artists: CatalogArtist[]; loading: boolean; error: string };
 export type RequestState = { trackId: string; stage: string; progress: number; error: string | null; liked?: boolean };
 const emptyArtists: CatalogArtist[] = [];
+const emptyCatalogSongs: CatalogSearchSong[] = [];
+const emptyCatalogAlbums: CatalogCollectionAlbum[] = [];
 const emptyGroups: ResultGroup[] = [];
+const emptyPlayerItems: PlayerItem[] = [];
 const emptyRecordings: RecordingResult[] = [];
 const resultFilters = ["All", "Songs", "Artists", "Albums"] as const;
 type ResultFilter = typeof resultFilters[number];
 const songRowClass = "group flex min-h-16 items-center gap-3 rounded-control px-2 py-2 hover:bg-hover focus-within:bg-hover";
 const songActionClass = "grid size-11 shrink-0 place-items-center rounded-full text-muted hover:bg-line hover:text-fg focus-visible:outline-2 focus-visible:outline-mint disabled:opacity-40";
+
+function isCatalogSearchSong(value: unknown): value is CatalogSearchSong {
+  return !!value && typeof value === "object" && typeof (value as CatalogSearchSong).key === "string" &&
+    typeof (value as CatalogSearchSong).source === "string" && typeof (value as CatalogSearchSong).title === "string" &&
+    typeof (value as CatalogSearchSong).artist === "string" &&
+    typeof (value as CatalogSearchSong).id === "string" && typeof (value as CatalogSearchSong).token === "string" &&
+    ((value as CatalogSearchSong).album === null || typeof (value as CatalogSearchSong).album === "string");
+}
+
+function isCatalogAlbum(value: unknown): value is CatalogCollectionAlbum {
+  return !!value && typeof value === "object" && typeof (value as CatalogCollectionAlbum).id === "string" &&
+    typeof (value as CatalogCollectionAlbum).title === "string" && typeof (value as CatalogCollectionAlbum).artist === "string";
+}
 let recentRaw: string | null = null;
 let recentValue: string[] = emptyRecent;
 
@@ -93,8 +111,18 @@ export function GlobalSearch({ initialQuery, discoverySeeds }: { initialQuery: s
   const activeExternal = external?.query === normalized ? external : null;
   const groups = activeLocal?.groups ?? emptyGroups;
   const catalogMatches = useMemo(() => groups.find((group) => group.type === "track")?.items ?? [], [groups]);
-  const externalItems = activeExternal?.items ?? emptyRecordings;
-  const visibleExternal = uniqueExternalResults(catalogMatches, externalItems);
+  const externalItems = useMemo(() => [...activeExternal?.items ?? emptyRecordings, ...activeExternal?.songs ?? emptyCatalogSongs],
+    [activeExternal]);
+  const visibleExternal = uniqueExternalResults(catalogMatches, activeExternal?.items ?? emptyRecordings);
+  const visibleCatalogSongs = useMemo(
+    () => uniqueCatalogSongs(catalogMatches, activeExternal?.songs ?? emptyCatalogSongs),
+    [catalogMatches, activeExternal?.songs],
+  );
+  const localAlbums = groups.find((group) => group.type === "album")?.items ?? emptyPlayerItems;
+  const visibleCatalogAlbums = useMemo(
+    () => uniqueCatalogAlbums(localAlbums, activeExternal?.albums ?? emptyCatalogAlbums),
+    [localAlbums, activeExternal?.albums],
+  );
   const remember = useCallback((value: string) => {
     const trimmed = value.trim();
     if (!trimmed) return;
@@ -178,17 +206,19 @@ export function GlobalSearch({ initialQuery, discoverySeeds }: { initialQuery: s
         if (body.catalog?.status === "not_configured") throw new Error("This server has no music catalog configured.");
         const artists = Array.isArray(body.artists) ? (body.artists as unknown[]).filter((artist): artist is CatalogArtist =>
           !!artist && typeof artist === "object" && typeof (artist as CatalogArtist).id === "string" && typeof (artist as CatalogArtist).name === "string") : [];
-        return { items: body.items as RecordingResult[], artists };
-      }).then(({ items, artists }) => {
+        const songs = Array.isArray(body.songs) ? body.songs.filter(isCatalogSearchSong) : [];
+        const albums = Array.isArray(body.albums) ? body.albums.filter(isCatalogAlbum) : [];
+        return { items: body.items as RecordingResult[], artists, songs, albums };
+      }).then(({ items, artists, songs, albums }) => {
         if (!searchResponseIsCurrent(normalized, input.current?.value.trim().slice(0, 100) ?? "", controller.signal.aborted) ||
             generation !== requestGeneration.current) return;
-        setExternal({ query: normalized, items, artists, loading: false, error: "" });
-        for (const item of items) {
+        setExternal({ query: normalized, items, artists, songs, albums, loading: false, error: "" });
+        for (const item of [...items, ...songs]) {
           if (item.existing?.playable) void hydratePlayable(item.existing.id);
         }
         setRequests((current) => {
           const next = { ...current };
-          for (const item of items) {
+          for (const item of [...items, ...songs]) {
             if (item.existing && !next[item.id] && !item.existing.playable) next[item.id] = {
               trackId: item.existing.id, stage: item.existing.stage, progress: 0,
               error: item.existing.stage === "failed" ? "Couldn’t add this song." : null,
@@ -198,7 +228,7 @@ export function GlobalSearch({ initialQuery, discoverySeeds }: { initialQuery: s
         });
       }).catch((error: unknown) => {
         if (searchResponseIsCurrent(normalized, input.current?.value.trim().slice(0, 100) ?? "", controller.signal.aborted) &&
-            generation === requestGeneration.current) setExternal({ query: normalized, items: [], artists: [], loading: false,
+            generation === requestGeneration.current) setExternal({ query: normalized, items: [], artists: [], songs: [], albums: [], loading: false,
           error: error instanceof Error ? error.message : "The music catalog could not be reached." });
       });
     }, 300);
@@ -266,7 +296,7 @@ export function GlobalSearch({ initialQuery, discoverySeeds }: { initialQuery: s
   };
   const retrySearch = () => {
     setLocal({ query: normalized, groups: [], errors: 0, loading: true });
-    setExternal({ query: normalized, items: [], artists: [], loading: true, error: "" });
+    setExternal({ query: normalized, items: [], artists: [], songs: [], albums: [], loading: true, error: "" });
     requestGeneration.current++;
     setRetry((value) => value + 1);
   };
@@ -276,7 +306,8 @@ export function GlobalSearch({ initialQuery, discoverySeeds }: { initialQuery: s
   };
   const localLoading = normalized.length >= 2 && activeLocal?.loading !== false;
   const externalLoading = normalized.length >= 2 && activeExternal?.loading !== false;
-  const isEmpty = !localLoading && !externalLoading && !groups.length && !visibleExternal.length && !activeExternal?.artists.length &&
+  const isEmpty = !localLoading && !externalLoading && !groups.length && !visibleExternal.length && !visibleCatalogSongs.length &&
+    !visibleCatalogAlbums.length && !activeExternal?.artists.length &&
     !activeExternal?.error && !activeLocal?.errors;
 
   return <div onKeyDown={onKeyDown} className="w-full">
@@ -315,7 +346,8 @@ export function GlobalSearch({ initialQuery, discoverySeeds }: { initialQuery: s
       Some library results couldn’t load. <button type="button" className="underline" onClick={retrySearch}>Retry</button>
     </p> : null}
     {normalized.length >= 2 && <>
-      <SearchResults groups={groups} recordings={visibleExternal} requests={requests} playable={playable} filter={filter}
+      <SearchResults groups={groups} recordings={visibleExternal} catalogSongs={visibleCatalogSongs}
+        catalogAlbums={visibleCatalogAlbums} requests={requests} playable={playable} filter={filter}
         query={normalized} localLoading={localLoading} catalogArtists={activeExternal?.artists ?? emptyArtists}
         canPlay={!!player} playDisabled={!player?.ready || !!player?.busy} offline={!online}
         onPlay={chooseTrack} onNavigate={() => remember(query)} onAdd={(item, youtubeUrl, like) => void addToLibrary(item, youtubeUrl, like)} />
@@ -326,8 +358,9 @@ export function GlobalSearch({ initialQuery, discoverySeeds }: { initialQuery: s
       {isEmpty && <p className="mt-6 text-sm text-muted">No matches. Try another spelling.</p>}
       {!localLoading && !externalLoading && !isEmpty && !activeLocal?.errors &&
         (filter !== "Songs" || !activeExternal?.error) && filter !== "All" &&
-        (filter === "Songs" ? !catalogMatches.length && !visibleExternal.length :
+        (filter === "Songs" ? !catalogMatches.length && !visibleExternal.length && !visibleCatalogSongs.length :
           !groups.some((group) => group.type === (filter === "Artists" ? "artist" : "album")) &&
+          (filter !== "Albums" || !visibleCatalogAlbums.length) &&
           (filter !== "Artists" || !activeExternal?.artists.length)) &&
         <p className="mt-6 text-sm text-muted">No {filter.toLowerCase()} found.</p>}
     </>}
@@ -404,10 +437,12 @@ export function ExternalRecording({ item, request, playable, busy, playDisabled,
 const albumHref = (id: string) => `/app/library/albums/${encodeURIComponent(id)}`;
 const artistHref = (id: string) => `/app/library/artists/${encodeURIComponent(id)}`;
 
-export function SearchResults({ groups, recordings, requests, playable, filter, query, localLoading, offline, canPlay, playDisabled,
+export function SearchResults({ groups, recordings, catalogSongs = emptyCatalogSongs, catalogAlbums = emptyCatalogAlbums,
+  requests, playable, filter, query, localLoading, offline, canPlay, playDisabled,
   onPlay, onNavigate, onAdd, catalogArtists = emptyArtists }: {
   groups: ResultGroup[]; canPlay: boolean; playDisabled: boolean; catalogArtists?: CatalogArtist[];
-  recordings: RecordingResult[]; requests: Record<string, RequestState>; playable: Record<string, PlayerItem>;
+  recordings: RecordingResult[]; catalogSongs?: CatalogSearchSong[]; catalogAlbums?: CatalogCollectionAlbum[];
+  requests: Record<string, RequestState>; playable: Record<string, PlayerItem>;
   filter: ResultFilter; query: string; localLoading: boolean; offline: boolean;
   onAdd: (item: RecordingResult, youtubeUrl?: string, like?: boolean) => void;
   onPlay: (item: PlayerItem) => void; onNavigate: () => void;
@@ -419,17 +454,28 @@ export function SearchResults({ groups, recordings, requests, playable, filter, 
     .map((artist): PlayerItem => ({ id: artist.id, type: "artist", title: artist.name }));
   const catalogIds = new Set(catalogOnly.map((item) => item.id));
   const artists = [...localArtists, ...catalogOnly];
-  const albums = groups.find((group) => group.type === "album")?.items ?? [];
+  const localAlbums = groups.find((group) => group.type === "album")?.items ?? emptyPlayerItems;
+  const catalogAlbumItems = uniqueCatalogAlbums(localAlbums, catalogAlbums).map((album): PlayerItem => ({
+    id: album.id, type: "album", title: album.title, artist: album.artist,
+  }));
+  const catalogAlbumIds = new Set(catalogAlbumItems.map((item) => item.id));
+  const albums = [...localAlbums, ...catalogAlbumItems];
+  const catalogSongHits = uniqueCatalogSongs(songs, catalogSongs);
+  const requestableSongs = [...recordings, ...catalogSongHits];
   const top = filter === "All" && !localLoading ? topSearchResult<TopCandidate>(query, [
     ...groups.flatMap((group) => group.items.map((item): TopCandidate => ({ ...item, source: "library", item }))),
     ...catalogOnly.map((item): TopCandidate => ({ ...item, source: "catalog-artist", item })),
-    ...recordings.map((recording): TopCandidate => ({
+    ...catalogAlbumItems.map((item): TopCandidate => ({ ...item, source: "catalog-album", item })),
+    ...requestableSongs.map((recording): TopCandidate => ({
       type: "track", title: recording.title, artist: recording.artist, source: "recording", recording,
     })),
   ]) : null;
   const topItem = top && top.source !== "recording" ? top.item : null;
   const topRecording = top?.source === "recording" ? top.recording : null;
-  const remainingRecordings = recordingsOutsideTop(recordings, topRecording, !!topRecording);
+  const remainingSongs = songs.filter((item) => item !== topItem);
+  const remainingArtists = artists.filter((item) => item !== topItem);
+  const remainingAlbums = albums.filter((item) => item !== topItem);
+  const remainingRecordings = recordingsOutsideTop(requestableSongs, topRecording, !!topRecording);
   const typeLabel = (item: PlayerItem) => item.type === "artist" ? "Artist" : item.type === "album" ? "Album" : "Song";
   return <>
     <div className={`mt-6 grid items-start gap-6 ${top ? "lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]" : ""}`}>
@@ -457,9 +503,9 @@ export function SearchResults({ groups, recordings, requests, playable, filter, 
             onAdd={(youtubeUrl, like) => onAdd(topRecording, youtubeUrl, like)} />
         </ul>}
       </section>}
-      {(filter === "All" || filter === "Songs") && (!!songs.length || !!remainingRecordings.length) && <section aria-label="Songs" className="min-w-0">
+      {(filter === "All" || filter === "Songs") && (!!remainingSongs.length || !!remainingRecordings.length || !!catalogSongHits.length) && <section aria-label="Songs" className="min-w-0">
         <h2 className="mb-3 text-xl font-bold">Songs</h2>
-        <ul>{songs.map((item) => <MusicItem as="li" item={item} key={item.id} className={songRowClass}>
+        <ul>{remainingSongs.map((item) => <MusicItem as="li" item={item} key={item.id} className={songRowClass}>
           <span className="relative shrink-0"><Artwork track={{ artworkUrl: item.thumb ?? "" }} className="size-12 rounded" /></span>
           <div className="min-w-0 flex-1">
             <button type="button" disabled={playDisabled} onClick={() => onPlay(item)} className="block max-w-full truncate text-left font-semibold hover:underline disabled:opacity-40">{item.title}</button>
@@ -476,8 +522,10 @@ export function SearchResults({ groups, recordings, requests, playable, filter, 
         </ul>
       </section>}
     </div>
-    {(filter === "All" || filter === "Artists") && !!artists.length && <CardShelf label="Artists" items={artists} round canMenu={canPlay} catalogIds={catalogIds} onNavigate={onNavigate} />}
-    {(filter === "All" || filter === "Albums") && !!albums.length && <CardShelf label="Albums" items={albums} canMenu={canPlay} onNavigate={onNavigate} />}
+    {(filter === "All" || filter === "Artists") && !!remainingArtists.length &&
+      <CardShelf label="Artists" items={remainingArtists} round canMenu={canPlay} catalogIds={catalogIds} onNavigate={onNavigate} />}
+    {(filter === "All" || filter === "Albums") && !!remainingAlbums.length &&
+      <CardShelf label="Albums" items={remainingAlbums} canMenu={canPlay} catalogIds={catalogAlbumIds} onNavigate={onNavigate} />}
   </>;
 }
 

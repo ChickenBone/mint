@@ -1,4 +1,4 @@
-# Optional override that lets a separately run Mint reach this catalog's read-only HTTP API.
+# Required private network overlay for the complete Mint Search experience.
 # Once per host:  docker network create mint-catalog-link
 # Start with:     docker compose -f compose.yml -f compose.consumer.yml up -d
 # Mint's web and worker join the same external network (Mint's docker-compose.catalog.yml) and call

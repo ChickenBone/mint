@@ -3,8 +3,10 @@
 Standalone music metadata aggregation, evidence-backed recording reconciliation,
 popularity graph and local vector search. MusicBrainz snapshots provide the
 foundation; targeted crawling enriches source coverage rather than replacing it.
-It runs independently by default, with an optional private Mint bridge.
-No upstream API keys are used.
+This service is required and must stay running for complete Mint Search and
+saved-request metadata enrichment. It runs in its own Compose project; Mint
+connects to its private read-only API. The separate authenticated artist/album
+bridge remains optional. No upstream API keys are used.
 
 ## Start locally
 
@@ -19,7 +21,12 @@ docker compose up --build -d
 
 Open **http://localhost:8097** for the live console.
 
-The first start downloads the local embedding model, so allow a few minutes.
+Keep this Compose project running alongside Mint. The first start downloads the
+local embedding model, so allow a few minutes; Mint Search is incomplete until
+`http://127.0.0.1:8097/readyz` succeeds. For host-run Mint development, set
+`MINT_CATALOG_URL=http://localhost:8097`. For containerized Mint, use
+`compose.consumer.yml` and the root `docker-compose.catalog.yml` overlay as
+described in the [self-hosting guide](../../docs/self-hosting.md#required-standalone-metadata-catalog-and-operations-console).
 If the page is not ready yet, check:
 
 ```sh

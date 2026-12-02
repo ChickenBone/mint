@@ -78,6 +78,37 @@ def test_release_dump_extracts_recording_ids_and_release_group_membership():
     assert not result.jobs and not result.ranked
 
 
+def test_musicbrainz_match_annotations_retain_recording_and_release_group_identity_hints():
+    recording = parse(
+        "recording",
+        {
+            "id": SONG,
+            "title": "Fixture Recording",
+            "disambiguation": "2011 remaster",
+            "video": False,
+            "length": 180000,
+        },
+    )
+    assert recording.annotations[0][1]["disambiguation"] == "2011 remaster"
+    assert recording.annotations[0][1]["video"] is False
+
+    album = parse(
+        "release-group",
+        {
+            "id": ALBUM,
+            "title": "Fixture Album",
+            "primary-type": "Album",
+            "secondary-types": ["Compilation"],
+        },
+    )
+    assert album.annotations[0][1]["primary_type"] == "Album"
+    assert album.annotations[0][1]["secondary_types"] == ["Compilation"]
+
+    artist_row = {**artist(), "aliases": [{"name": "Fixture Alias"}]}
+    artist_result = parse("artist", artist_row)
+    assert artist_result.annotations[0][1]["aliases"] == ["Fixture Alias"]
+
+
 def test_dump_large_genre_lists_preserve_full_attribution_without_crawler_budget_changes():
     row = {**artist(), "genres": [{"name": f"Genre {i}"} for i in range(102)]}
     result = parse("artist", row)

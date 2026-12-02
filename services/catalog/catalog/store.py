@@ -21,6 +21,8 @@ BULK_JOB_SQL = """(task IN ('mb-albums','mb-songs','mb-releases','mb-release','d
     'ytm-search','apple-search','mb-search','ytm-related')
     OR (task IN ('lookup','deezer-lookup') AND kind IN ('artist','album')))"""
 SEARCH_TASKS = ("ytm-search", "apple-search", "mb-search")
+SEARCH_REFRESH_SECONDS = 30 * 86400
+DETAIL_REFRESH_SECONDS = 7 * 86400
 
 
 def search_text(value) -> str:
@@ -75,7 +77,7 @@ class Store:
 
     def enqueue(
         self, conn, task, country, kind, identifier, priority=0.0, page=0, *,
-        album_key=None, demand_priority=0.0,
+        album_key=None, demand_priority=0.0, refresh_completed=False,
     ):
         source = task_source(task)
         if task == "chart" or task.endswith("-chart"):
@@ -126,6 +128,16 @@ class Store:
                 demand_priority,
             ),
         )
+        if refresh_completed and task in ("mb-search", "mb-lookup") and kind == "song":
+            # Completed jobs retain their normal refresh deadline; keep an hour of successful cache.
+            interval = SEARCH_REFRESH_SECONDS if task == "mb-search" else DETAIL_REFRESH_SECONDS
+            conn.execute(
+                """UPDATE jobs SET due_at=now(),ready=true
+                   WHERE key=%s AND NOT dead AND attempts=0 AND last_error IS NULL
+                     AND lease_until<=now() AND due_at>now()
+                     AND due_at<=now()+make_interval(secs=>%s)""",
+                (key, interval - 3600),
+            )
 
     def seed(self):
         with self.transaction() as conn:

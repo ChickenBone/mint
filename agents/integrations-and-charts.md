@@ -12,7 +12,7 @@ Read-only Plex mode must not claim/create libraries, scan, write playlists or mo
 
 - **Google/YouTube Music:** read-only OAuth import of music likes and selected playlists. Do not post or edit upstream content. Existing-library indexing should complete before synchronization triggers acquisition.
 - **Spotify:** optional read-only playlist metadata and confident local matches, preserving order/repeats. Do not stream Spotify audio, use its analysis API or automatically download missing entries. Current developer-app restrictions require verification; see [Spotify](../docs/spotify.md).
-- **MusicBrainz:** recording/release matching with conservative identity validation and instance rate limits. Ordinary local search should not send queries upstream; explicit missing-music/chart resolution may.
+- **MusicBrainz:** metadata is ingested by Mint's standalone catalog. Listener search, request resolution, chart matching and worker acquisition identity matching query the catalog, never MusicBrainz directly or as a fallback. Separate artist metadata and artwork workflows remain provider-backed and paced.
 - **Lidarr/TorBox:** configured release acquisition first, with optional Prowlarr/indexers. TorBox provider access does not supply a searchable Usenet indexer account.
 - **Cobalt:** self-hosted eligible YouTube audio fallback. Source availability and rights are not guaranteed. Do not implement CAPTCHA/entitlement bypasses or force incorrect sources.
 
@@ -51,5 +51,16 @@ Available songs use native player/queue behavior and Plex-first art. Missing son
 **Play local songs** preserves chart rank order and explains skips. It never acquires songs. Only an explicit authorized member request enters acquisition; public visitors cannot submit requests or receive playback authorization.
 
 Reuse signed account-bound recording resolution, ownership, deduplication and the existing job lifecycle. Pin a selected recording through downstream matching so acquisition cannot substitute a same-name edition. If identity/source is insufficient, expose a resolution flow instead of success-shaped queueing.
+
+An explicit import/like of a catalog song without a recording MBID creates a
+deduplicated pending request, not permission to download a guessed match. The
+acquisition worker resolves its catalog key against one compatible recording,
+using exact title/artist/version and album or duration corroboration. Missing
+metadata requests authenticated catalog ingestion and waits with bounded retries.
+Ambiguous, incomplete or conflicting identities stop in the existing failed/retry
+flow without audio acquisition. Browsing/searching alone still creates no tracks.
+Configure the same `CATALOG_DEMAND_TOKEN` on Mint's worker and catalog search
+service for background enrichment; upstream reads retain the catalog crawler's
+shared host budgets, pause controls and backoff.
 
 Recommendations and Spotify sync do not silently acquire music. YouTube sync's explicitly enabled acquisition and a member's explicit missing-song/chart request are different product flows.

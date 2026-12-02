@@ -498,6 +498,7 @@
         "apps/worker/src/jobs/acquire.ts",
         "apps/worker/src/jobs/finalize.ts",
         "apps/worker/src/jobs/search-request-enrichment.ts",
+        "apps/worker/src/jobs/catalog-request.ts",
         "apps/worker/src/jobs/torbox-bridge*.ts",
         "apps/worker/src/jobs/media.integration.test.ts",
         "apps/worker/src/services/torbox*.ts",
