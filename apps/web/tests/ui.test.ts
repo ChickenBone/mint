@@ -41,7 +41,7 @@ function renderSearch(element: React.ReactElement) {
 }
 
 test("badges center icons with text and space them apart", () => {
-  const html = renderToStaticMarkup(createElement(Badge, { tone: "danger" }, "Disabled"));
+  const html = renderToStaticMarkup(jsx(Badge, { tone: "danger", children: "Disabled" }));
   assert.match(html, /items-center/);
   assert.match(html, /gap-1\.5/);
 });
