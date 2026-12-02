@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchSpotifyItem, normalizeSpotifyItem, parseSpotifyPlaylistId, SpotifyClient, SpotifyError, spotifyJson,
+import { matchSpotifyItem, normalizeSpotifyItem, normalizeSpotifyRecentPlays, parseSpotifyPlaylistId, SpotifyClient, SpotifyError, spotifyJson,
   spotifyTokenRequest, type SpotifySourceItem } from "@mint/core/spotify";
 
 const playlistId = "0123456789ABCDEFGHIJKL";
@@ -103,4 +103,17 @@ test("token endpoint uses confidential server credentials and a form, never prov
       if (value === undefined) delete process.env[name!]; else process.env[name!] = value;
     }
   }
+});
+
+test("recently played import parses up to 50 plays, skips rows without a valid play time and requests limit=50", async () => {
+  const body = { items: [{ track, played_at: "2026-01-02T03:04:05.000Z" }, { track, played_at: "nope" }, { track }] };
+  const plays = normalizeSpotifyRecentPlays(body);
+  assert.equal(plays.length, 1);
+  assert.equal(plays[0]!.playedAt.toISOString(), "2026-01-02T03:04:05.000Z");
+  assert.equal(plays[0]!.title, "Song (Live)");
+  assert.throws(() => normalizeSpotifyRecentPlays({ items: Array.from({ length: 51 }, () => ({ track, played_at: "2026-01-02T00:00:00Z" })) }));
+  let requested = "";
+  const client = new SpotifyClient(async () => "t", (async (url: URL) => { requested = String(url); return Response.json(body); }) as typeof fetch);
+  assert.equal((await client.recentlyPlayed()).length, 1);
+  assert.equal(requested, "https://api.spotify.com/v1/me/player/recently-played?limit=50");
 });

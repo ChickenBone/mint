@@ -3,9 +3,9 @@ import { and, asc, eq, gt, inArray, isNotNull, lte, ne, or, sql, type SQL } from
 import { z } from "zod";
 import { decrypt, encrypt, randomToken, sha256 } from "./crypto";
 import { type Db, schema } from "./db/index";
-import { spotifyAccounts as accounts, spotifyEntries as entries, spotifyOauthStates as states, spotifyPlaylists as playlists } from "./db/spotify";
+import { spotifyAccounts as accounts, spotifyEntries as entries, spotifyOauthStates as states, spotifyPlaylists as playlists, spotifyRecentPlays as recentPlays } from "./db/spotify";
 import { PLAYABLE, UUID } from "./playback";
-import { matchSpotifyItem, normalizeSpotifyItem, SPOTIFY_SCOPES, SpotifyClient, spotifyExtended, SpotifyError, spotifyMetadataKey,
+import { matchSpotifyItem, normalizeSpotifyItem, SPOTIFY_RECENT_LIMIT, SPOTIFY_RECENT_SCOPE, SPOTIFY_SCOPES, SpotifyClient, spotifyExtended, SpotifyError, spotifyMetadataKey,
   spotifyPlaylistSchema, spotifyTokenRequest, type SpotifyFetch, type SpotifyPlaylist, type SpotifySourceItem } from "./spotify";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -18,7 +18,7 @@ export async function beginSpotifyOAuth(db: Db, userId: string, sessionHash: str
   await db.insert(states).values({ hash: sha256(state), userId, sessionHash, verifierEnc: encrypt(verifier), expiresAt: new Date(Date.now() + 600_000) });
   const url = new URL("https://accounts.spotify.com/authorize");
   url.search = new URLSearchParams({ client_id: process.env.SPOTIFY_CLIENT_ID ?? "", response_type: "code",
-    redirect_uri: redirectUri, scope: SPOTIFY_SCOPES.join(" "), state,
+    redirect_uri: redirectUri, scope: [...SPOTIFY_SCOPES, SPOTIFY_RECENT_SCOPE].join(" "), state,
     code_challenge_method: "S256", code_challenge: createHash("sha256").update(verifier).digest("base64url") }).toString();
   return url.href;
 }
@@ -166,6 +166,44 @@ async function recordFailure(db: Db | Tx, userId: string, error: unknown, playli
     .where(and(eq(playlists.id, playlistId), eq(playlists.userId, userId)));
 }
 
+/** Imports the 50 most recent plays as listening history; never fails playlist sync unless rate limited. */
+async function importRecentPlays(tx: Tx, userId: string, scope: string, client: SpotifyClient) {
+  if (!scope.split(" ").includes(SPOTIFY_RECENT_SCOPE)) return;
+  let plays;
+  try { plays = await client.recentlyPlayed(); }
+  catch (error) {
+    if (error instanceof SpotifyError && [401, 429].includes(error.status)) throw error;
+    return;
+  }
+  const titles = [...new Set(plays.filter((i) => !i.unavailable).map((i) => spotifyMetadataKey(i.title)))];
+  const tracks = schema.tracks;
+  const candidates = titles.length ? await tx.select({ id: tracks.id, title: tracks.title, artist: tracks.artist, album: tracks.album,
+    durationSec: sql<number | null>`coalesce(${tracks.existingDurationSec},${tracks.durationSec})` })
+    .from(tracks).where(and(PLAYABLE, localPlex,
+      inArray(sql`trim(regexp_replace(lower(normalize(${tracks.title}, NFKC)), '[^[:alnum:]]+', ' ', 'g'))`, titles))).limit(5_001) : [];
+  const grouped = new Map<string, typeof candidates>();
+  for (const candidate of candidates) {
+    const key = spotifyMetadataKey(candidate.title);
+    const group = grouped.get(key) ?? []; group.push(candidate); grouped.set(key, group);
+  }
+  const values = plays.map(({ unavailable: _, ...play }, position) => ({ ...play, userId, position,
+    ...matchSpotifyItem({ ...play, unavailable: _ }, grouped.get(spotifyMetadataKey(play.title)) ?? []) }));
+  await tx.delete(recentPlays).where(eq(recentPlays.userId, userId));
+  if (values.length) await tx.insert(recentPlays).values(values);
+}
+
+/** Distinct artists from recent plays, most recently played first, for recommendation and catalog seeding. */
+export async function spotifyRecentSeedArtists(db: Db | Tx, userId: string, limit = 25) {
+  const rows = await db.select({ artists: recentPlays.artists }).from(recentPlays)
+    .where(eq(recentPlays.userId, userId)).orderBy(asc(recentPlays.position)).limit(SPOTIFY_RECENT_LIMIT);
+  const seen = new Map<string, string>();
+  for (const { artists } of rows) for (const name of artists) {
+    const key = spotifyMetadataKey(name);
+    if (key && !seen.has(key)) seen.set(key, name);
+  }
+  return [...seen.values()].slice(0, limit);
+}
+
 /** Discovers metadata, then syncs selected playlists. No acquisition queue or upstream write is used. */
 export async function syncSpotifyAccount(db: Db, userId: string, options: { transport?: SpotifyFetch; discover?: boolean; playlistId?: string; scheduled?: boolean } = {}) {
   const failure = await db.transaction(async (outer) => {
@@ -184,6 +222,7 @@ export async function syncSpotifyAccount(db: Db, userId: string, options: { tran
           options.playlistId ? eq(playlists.id, options.playlistId) : undefined))
           .orderBy(sql`${playlists.lastSyncedAt} asc nulls first`, asc(playlists.id)).limit(501);
         if (selected.length > 500) throw new SpotifyError("Select at most 500 Spotify playlists.");
+        await importRecentPlays(tx, userId, account.scope, client);
         let failed = 0;
         for (const playlist of selected) {
           // Savepoints isolate a failed playlist; successful snapshots and rotated tokens still persist.

@@ -2,6 +2,9 @@ import { z } from "zod";
 
 export const SPOTIFY_QUEUE = "mint-spotify";
 export const SPOTIFY_SCOPES = ["playlist-read-private", "playlist-read-collaborative"] as const;
+/** Optional: requested at connect time, but existing connections without it keep syncing playlists. */
+export const SPOTIFY_RECENT_SCOPE = "user-read-recently-played";
+export const SPOTIFY_RECENT_LIMIT = 50;
 export const SPOTIFY_MAX_ITEMS = 10_000;
 export const spotifyConfigured = () => Boolean(process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET && process.env.ENCRYPTION_KEY);
 export const spotifyExtended = () => process.env.SPOTIFY_API_MODE === "extended";
@@ -68,6 +71,21 @@ export function normalizeSpotifyItem(raw: unknown): SpotifySourceItem {
     album: track?.album?.name ?? null, durationMs: track?.duration_ms ?? null, isrc: track?.external_ids?.isrc ?? null,
     addedAt: row.added_at ?? null, addedBy: row.added_by?.id ?? null, unavailable,
   };
+}
+
+export interface SpotifyRecentPlay extends SpotifySourceItem { playedAt: Date }
+
+/** Parses `GET /me/player/recently-played`; skips rows without a valid play time and caps at 50 plays. */
+export function normalizeSpotifyRecentPlays(body: unknown): SpotifyRecentPlay[] {
+  const { items } = z.object({ items: z.array(z.unknown()).max(SPOTIFY_RECENT_LIMIT) }).parse(body);
+  const plays: SpotifyRecentPlay[] = [];
+  for (const raw of items) {
+    const playedAt = z.object({ played_at: z.string().max(100) }).safeParse(raw);
+    const at = playedAt.success ? new Date(playedAt.data.played_at) : null;
+    if (!at || Number.isNaN(at.getTime())) continue;
+    plays.push({ ...normalizeSpotifyItem(raw), playedAt: at });
+  }
+  return plays;
 }
 
 export const spotifyMetadataKey = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -139,6 +157,9 @@ export class SpotifyClient {
       next = body.next ?? null;
       if (!next && count !== total) throw new SpotifyError("Spotify returned an incomplete collection. The previous snapshot was kept.");
     }
+  }
+  async recentlyPlayed() {
+    return normalizeSpotifyRecentPlays(await this.get(`me/player/recently-played?limit=${SPOTIFY_RECENT_LIMIT}`));
   }
   async playlist(id: string) { return spotifyPlaylistSchema.parse(await this.get(`playlists/${parseSpotifyPlaylistId(id)}`)); }
 }
