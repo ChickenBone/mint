@@ -11,7 +11,8 @@ import { collectionMutationSchema, createCollectionSchema, historyEventSchema, M
 import { collectionDetail, createCollection, deleteHistory, listCollections, musicProfile, mutateCollection,
   importedLikeCandidates, parseImportedLikesCursor, organizeCollection, playlistLibrarySearch, recordHistory, respondInvitation, setPrivateSession, smartTracks } from "../src/lib/music-store";
 import { importLikedSongs } from "../src/lib/music-client";
-import { discoverMusic } from "../src/lib/music-discovery";
+import { discoverMusic, rankLibraryCandidates } from "../src/lib/music-discovery";
+import { spotifyAccounts, spotifyRecentPlays } from "@mint/core/spotify-db";
 import { catalogItems } from "../src/lib/player-catalog";
 import { collectionFromParams, collectionParams, loadCollection } from "../src/lib/browser-catalog";
 
@@ -39,6 +40,17 @@ test("music contracts validate safe rules, revisions and bounded history", () =>
 });
 
 const url = process.env.MUSIC_TEST_DATABASE_URL;
+test("recent Spotify artists outrank unheard library songs without overriding explicit picks", () => {
+  const mk = (id: string, artist: string) => ({ id, title: id, artist, album: null }) as never;
+  const candidates = [mk("x", "Elsewhere"), mk("r", "Recent Artist"), mk("p", "Picked Artist")];
+  const rank = (recentArtists: string[]) => rankLibraryCandidates({ userId: "u", day: "2026-01-01", candidates, picked: true,
+    artists: new Set(["Picked Artist"]), albums: new Set(), recentArtists: new Set(recentArtists), counts: new Map() });
+  const withRecent = rank(["Recent Artist"]);
+  assert.deepEqual(withRecent.map((r) => r.track.id), ["p", "r", "x"]);
+  assert.match(withRecent[1]!.reason, /recent Spotify/);
+  assert.equal(rank([]).find((r) => r.track.id === "r")!.score, 1, "no plays degrades to the existing unheard score");
+});
+
 test("legacy favorites are copied explicitly through existing likes writes, once per song", async () => {
   const calls: string[] = [];
   const a = randomUUID(), b = randomUUID();
@@ -79,7 +91,7 @@ test("native music persists isolation, collaboration, duplicates, privacy and li
   const previous = globalDb.__mintDb;
   globalDb.__mintDb = { db, pool };
   try {
-    for (const migration of ["0000_init", "0001_workers", "0002_drop_previews", "0003_track_artwork_url", "0004_existing_library", "0005_analysis", "0006_music", "0009_playback_scale", "0019_source_choices", "0021_catalog_song_requests"]) {
+    for (const migration of ["0000_init", "0001_workers", "0002_drop_previews", "0003_track_artwork_url", "0004_existing_library", "0005_analysis", "0006_music", "0009_playback_scale", "0019_source_choices", "0021_catalog_song_requests", "0010_spotify", "0023_spotify_recent_plays"]) {
       const source = await readFile(new URL(`../../../packages/core/migrations/${migration}.sql`, import.meta.url), "utf8");
       for (const statement of source.replaceAll('"public".', `"${namespace}".`).split("--> statement-breakpoint")) {
         if (statement.trim()) await pool.query(statement);
@@ -329,6 +341,18 @@ test("native music persists isolation, collaboration, duplicates, privacy and li
       const rediscover = await discoverMusic(db, owner.id, "rediscover");
       assert.equal(rediscover.items[0]?.track.id, a.id); assert.match(rediscover.items[0]?.reason ?? "", /Last played/);
       assert.equal((await db.select({ count: sql<number>`count(*)::int` }).from(schema.tracks))[0]!.count, count, "discovery must never acquire or invent tracks");
+    });
+
+    await suite.test("recent Spotify plays seed only their own user's for-you mix", async () => {
+      await db.insert(spotifyAccounts).values({ userId: stranger.id, providerId: "p", displayName: "S", accessTokenEnc: "x", refreshTokenEnc: "x",
+        expiresAt: new Date(Date.now() + 3600_000), scope: "user-read-recently-played" });
+      await db.insert(spotifyRecentPlays).values({ userId: stranger.id, position: 0, playedAt: new Date(), title: "Heard", artists: ["Other Artist"],
+        status: "missing", reason: "fixture" });
+      const mine = await discoverMusic(db, stranger.id, "for-you");
+      assert.equal(mine.items[0]?.track.id, c.id);
+      assert.match(mine.items[0]?.reason ?? "", /recent Spotify/);
+      const others = await discoverMusic(db, editor.id, "for-you");
+      assert.equal(others.items.some((r) => /Spotify/.test(r.reason)), false, "another user's plays must not seed recommendations");
     });
 
     await suite.test("deleting native collections cascades entries but never removes library files", async () => {
