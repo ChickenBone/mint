@@ -21,7 +21,8 @@ test("chart → exact local playback / explicit acquisition → progress → pla
   const url = new URL(database!); url.pathname = `/${namespace}`;
   const pool = new pg.Pool({ connectionString: url.toString() }), db = drizzle(pool, { schema });
   const shared = globalThis as typeof globalThis & { __mintDb?: { db: typeof db; pool: pg.Pool }; __mintChartRedis?: Redis };
-  const previous = shared.__mintDb, previousSecret = process.env.MINT_SIGNING_SECRET, previousRedis = process.env.REDIS_URL;
+  const previous = shared.__mintDb, previousSecret = process.env.MINT_SIGNING_SECRET, previousRedis = process.env.REDIS_URL,
+    previousCatalog = process.env.MINT_CATALOG_URL;
   shared.__mintDb = { db, pool };
   process.env.MINT_SIGNING_SECRET = "chart-integration-fixture-secret-at-least-32-characters";
   process.env.REDIS_URL = cache;
@@ -47,11 +48,16 @@ test("chart → exact local playback / explicit acquisition → progress → pla
     assert.equal(privatePage.items[0]!.item!.id, available!.id);
     assert.equal((await chartPage("apple-us", owner!.id, 1, 1)).items[0]!.rank, 2);
     await assert.rejects(chartPage("apple-us", owner!.id, 1, 1, "changed"), /chart has changed/);
+    process.env.MINT_CATALOG_URL = "http://catalog.test";
+    const catalogRecording = { key: `musicbrainz:global:song:${recordingId}`, source: "musicbrainz", kind: "song",
+      provider_id: recordingId, title: entry.title, artist: entry.artist, album: entry.album };
     t.mock.method(globalThis, "fetch", async (input: string) => {
-      assert.equal(new URL(String(input)).hostname, "musicbrainz.org", "Only the recording identity is sent to MusicBrainz");
-      assert.equal(new URL(String(input)).searchParams.get("query"), "isrc:USFI12600001", "Prefer the provider's recording identifier over a text search");
-      return Response.json({ recordings: [{ id: recordingId, title: entry.title, length: 180000,
-        "artist-credit": [{ name: entry.artist }], releases: [{ title: entry.album }], isrcs: [entry.isrc] }] });
+      const target = new URL(String(input));
+      assert.equal(target.origin, "http://catalog.test", "Chart matching queries the metadata catalog, never MusicBrainz directly");
+      if (target.pathname === "/v1/search") return Response.json({ mode: "hybrid",
+        results: target.searchParams.get("kind") === "song" ? [catalogRecording] : [] });
+      assert.equal(decodeURIComponent(target.pathname), `/v1/entities/${catalogRecording.key}`);
+      return Response.json({ entity: catalogRecording, annotations: { duration_ms: 180_000 }, edges: [] });
     });
     const requests = await Promise.all(Array.from({ length: 4 }, () => chartAcquisition(owner!.id, { chart: "apple-us", entry: entry.id })));
     assert.ok(requests.every((result) => result.status === "requested"));
@@ -104,6 +110,7 @@ test("chart → exact local playback / explicit acquisition → progress → pla
     opened.__mintRedis?.disconnect(); delete opened.__mintQueues; delete opened.__mintRedis;
     if (previousSecret === undefined) delete process.env.MINT_SIGNING_SECRET; else process.env.MINT_SIGNING_SECRET = previousSecret;
     if (previousRedis === undefined) delete process.env.REDIS_URL; else process.env.REDIS_URL = previousRedis;
+    if (previousCatalog === undefined) delete process.env.MINT_CATALOG_URL; else process.env.MINT_CATALOG_URL = previousCatalog;
     await redis.del(chartCacheKey(CHARTS[0]!)); redis.disconnect();
     await pool.end(); await admin.query(`drop database "${namespace}"`); await admin.end();
   }

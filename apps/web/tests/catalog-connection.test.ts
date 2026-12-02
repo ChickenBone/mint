@@ -92,6 +92,7 @@ test("artist Albums and Songs keep both catalog sources in their appropriate vie
       "@/lib/browser-catalog": { collectionParams, collectionFromParams: () => ({ success: true, data: collection }), metadataFilterKeys: [] },
       "@/lib/format": { formatDuration: () => "3:00" },
       "./collection-actions": { CollectionActions: () => null },
+      "./save-album-button": { SaveAlbumButton: () => null },
       "./catalog-collection-songs": {
         catalogQueryMatches, useCatalogCollection: () => ({ data: { items: [catalogSong], albums: [catalogAlbum] }, loading: false }),
         CatalogCollectionRows: ({ items }: { items: typeof catalogSong[] }) =>

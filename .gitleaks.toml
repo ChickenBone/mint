@@ -9,6 +9,8 @@ useDefault = true
 description = "Test fixtures and documented placeholder identifiers"
 paths = [
   '''apps/worker/src/music-requests\.test\.ts''',
+  # Fixture session tokens and their SHA-256 hashes on the unmerged `migration` branch.
+  '''packages/domain-accounts/tests/session-(lookup|lifecycle)\.test\.ts''',
 ]
 regexTarget = "secret"
 regexes = [

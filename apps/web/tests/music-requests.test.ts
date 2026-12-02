@@ -665,14 +665,17 @@ test("signed recording requests are account-bound, duplicate-safe, retriable and
       provider_id: releaseId, title: item.album, artist: item.artist, album: null };
     const catalogSongs = [id, alternateId].map((recordingId) => ({ key: `musicbrainz:global:song:${recordingId}`,
       source: "musicbrainz", kind: "song", provider_id: recordingId, title: item.title, artist: item.artist, album: item.album }));
+    // Reachable only through the album's graph edges, not text search.
+    const albumOnlyId = randomUUID(), albumSongs = [...catalogSongs, { key: `musicbrainz:global:song:${albumOnlyId}`,
+      source: "musicbrainz", kind: "song", provider_id: albumOnlyId, title: "Second Light", artist: item.artist, album: item.album }];
     const catalogFetcher: typeof fetch = async (input) => {
       const target = new URL(String(input));
       if (target.pathname === "/v1/search") return Response.json({ mode: "hybrid",
         results: target.searchParams.get("kind") === "album" ? [release] : catalogSongs });
       const key = decodeURIComponent(target.pathname.slice("/v1/entities/".length));
-      if (key === release.key) return Response.json({ entity: release, edges: catalogSongs.map((song) =>
+      if (key === release.key) return Response.json({ entity: release, edges: albumSongs.map((song) =>
         ({ source: song.key, target: key, relation: "album" })) });
-      return Response.json({ entity: catalogSongs.find((song) => song.key === key),
+      return Response.json({ entity: albumSongs.find((song) => song.key === key),
         annotations: { duration_ms: 90_000 }, edges: [{ source: key, target: release.key, relation: "album" }] });
     };
     const collection = await catalogCollectionRecordings(owner!.id, artistPlayerId(item.artist),
@@ -682,10 +685,13 @@ test("signed recording requests are account-bound, duplicate-safe, retriable and
     assert.deepEqual(collection.albums, [], "the exact playable release-group identity is not presented as an unowned album");
     const albumCollection = () => catalogCollectionRecordings(owner!.id, albumPlayerId(item.artist, item.album),
       { catalog: { env: { MINT_CATALOG_URL: "http://catalog.test" }, fetcher: catalogFetcher } });
-    assert.deepEqual((await albumCollection()).items.map((row) => row.id), [alternateId],
-      "the real distinct-ID query attaches the verified local album only");
+    assert.deepEqual((await albumCollection()).items.map((row) => row.id), [albumOnlyId],
+      "the verified local album attaches its catalog songs, listing an owned title's other editions once");
     await db.update(schema.tracks).set({ mbReleaseGroupId: null }).where(eq(schema.tracks.id, trackId));
-    assert.deepEqual((await albumCollection()).items, [], "an unverified local album cannot borrow catalog recordings by name");
+    assert.deepEqual((await albumCollection()).items.map((row) => row.id), [albumOnlyId],
+      "a local album without a release group is identified by name, like an unowned album");
+    await db.update(schema.tracks).set({ mbReleaseGroupId: randomUUID() }).where(eq(schema.tracks.id, trackId));
+    assert.deepEqual((await albumCollection()).items, [], "a local album verified as another release group cannot borrow catalog recordings by name");
     await db.update(schema.tracks).set({ mbReleaseGroupId: releaseId }).where(eq(schema.tracks.id, trackId));
     const secondToken = signToken("music-request", { userId: other!.id, recording: item }, 60000);
     assert.equal((await requestRecording(other!.id, secondToken)).needsQueue, false);
