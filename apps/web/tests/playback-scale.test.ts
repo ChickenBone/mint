@@ -120,6 +120,8 @@ test("100,123-track snapshots hydrate only a bounded window, preserve exact memb
         assert.equal(queue.context.total, page.total, "search queue membership matches displayed results");
       }
       assert.equal((await catalogItems({ userId: owner!.id, q: "beyonce halo" })).items[0]?.id, accent!.id);
+      const albums = await catalogItems({ userId: owner!.id, type: "album", q: "beyonce" });
+      assert.equal(albums.items.length, 0, "tracks without album metadata do not form an Unknown album");
       assert.equal((await catalogItems({ userId: owner!.id, q: "!!!" })).total, 0);
       const selected = await openQueue(owner!.id, { collection: { kind: "library", query: "beyonce halo" }, shuffle: false });
       const appended = await editQueue(owner!.id, selected.context.id, selected.context.revision, selected.items[0]!.queueId!,

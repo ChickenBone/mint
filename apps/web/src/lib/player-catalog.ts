@@ -205,7 +205,9 @@ export async function catalogItems(opts: {
     return { items: rows.map((p) => ({ id: p.id, title: p.title, type: "playlist", thumb: p.artworkUrl ?? undefined })), total: count[0]?.n ?? 0, start };
   }
   const q = opts.q ?? (collection.kind === "library" ? collection.query : undefined);
-  const where = catalogWhere(collection, opts.userId, q);
+  const baseWhere = catalogWhere(collection, opts.userId, q);
+  // Tracks without album metadata must not be grouped into a synthetic "Unknown album".
+  const where = opts.type === "album" ? and(baseWhere, sql`coalesce(nullif(trim(${t.album}), ''), '') <> ''`) : baseWhere;
   if (collection.kind === "artist") title = Buffer.from(collection.id.slice(3), "base64url").toString("utf8");
   if (collection.kind === "album") title = JSON.parse(Buffer.from(collection.id.slice(3), "base64url").toString("utf8"))[1] || "Unknown album";
   if (opts.type === "artist" || opts.type === "album") {
