@@ -354,3 +354,10 @@ test("ConfirmDialog renders an accessible modal dialog for destructive actions",
   assert.match(html, />Cancel<\/button>/);
   assert.match(html, />Delete playlist<\/button>/);
 });
+
+test("selects share a styled option list and inset chevron", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/app/globals.css", import.meta.url), "utf8");
+  assert.match(css, /select:not\(\[multiple\]\):not\(\[size\]\) \{[^}]*padding-inline-end: 2\.75rem;[^}]*background-position: right 1rem center;/);
+  assert.match(css, /select option,\s*select optgroup \{[^}]*background-color: var\(--color-elevated\);/);
+});
